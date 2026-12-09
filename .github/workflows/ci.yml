@@ -54,6 +54,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure --timeout 30
 
       - name: Test Python shared-core binding
+        if: matrix.sanitizers == 'OFF'
         run: |
           PAX_LIB_PATH="$PWD/build/libpax.so" python3 tests/bindings/test_python_binding.py
 
