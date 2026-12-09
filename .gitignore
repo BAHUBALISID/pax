@@ -1,0 +1,37 @@
+# Build directories
+build/
+build-*/
+out/
+cmake-build-*/
+compile_commands.json
+.vs/
+*.user
+
+# Compiled binaries and archives
+*.exe
+*.dll
+*.so
+*.so.*
+*.dylib
+*.node
+*.a
+*.lib
+*.pdb
+*.o
+*.obj
+
+# Python & Node artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+node_modules/
+bindings/node/build/
+
+# Logs, temporary traces & local captures
+*.log
+*.trace
+*.tmp
+.pax_cache/
+Testing/

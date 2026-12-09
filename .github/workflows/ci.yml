@@ -1,0 +1,92 @@
+name: PAX CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  linux-gcc-and-sanitizers:
+    name: Linux (${{ matrix.compiler }}, ${{ matrix.sanitizers }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc
+            cc: gcc
+            cxx: g++
+            sanitizers: "OFF"
+            build_type: Release
+          - compiler: clang-asan-ubsan
+            cc: clang
+            cxx: clang++
+            sanitizers: "ON"
+            build_type: Debug
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config libcurl4-openssl-dev libssl-dev zlib1g-dev libgtest-dev clang libnode-dev nodejs
+
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DPAX_BUILD_TESTS=ON \
+            -DPAX_ENABLE_SANITIZERS=${{ matrix.sanitizers }} \
+            -DPAX_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Run CTest
+        env:
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Test Python shared-core binding
+        run: |
+          PAX_LIB_PATH="$PWD/build/libpax.so" python3 tests/bindings/test_python_binding.py
+
+      - name: Test Node.js native N-API binding
+        if: matrix.sanitizers == 'OFF'
+        run: |
+          PAX_NODE_ADDON="$PWD/build/pax_node.node" node tests/bindings/test_node_binding.mjs
+
+  windows-ucrt64:
+    name: Windows (MSYS2 UCRT64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-gtest
+
+      - name: Configure and build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DPAX_BUILD_TESTS=ON -DPAX_WARNINGS_AS_ERRORS=ON
+          cmake --build build --parallel
+
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure
