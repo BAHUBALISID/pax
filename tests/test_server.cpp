@@ -13,6 +13,7 @@ using socklen_t = int;
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -24,10 +25,32 @@ namespace {
 void close_sock(intptr_t fd) {
     if (fd < 0) return;
 #ifdef _WIN32
+    shutdown(static_cast<SOCKET>(fd), SD_BOTH);
     closesocket(static_cast<SOCKET>(fd));
 #else
+    ::shutdown(static_cast<int>(fd), SHUT_RDWR);
     ::close(static_cast<int>(fd));
 #endif
+}
+
+// Returns 1 if readable, 0 on timeout, -1 on error
+int wait_readable(intptr_t fd, int timeout_ms) {
+    if (fd < 0) return -1;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+#ifdef _WIN32
+    FD_SET(static_cast<SOCKET>(fd), &rfds);
+    const int nfds = 0;
+#else
+    const int ifd = static_cast<int>(fd);
+    if (ifd >= FD_SETSIZE) return 1;
+    FD_SET(ifd, &rfds);
+    const int nfds = ifd + 1;
+#endif
+    timeval tv{};
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    return select(nfds, &rfds, nullptr, nullptr, &tv);
 }
 
 #ifdef _WIN32
@@ -133,21 +156,41 @@ void TestHttpServer::stop() {
     if (accept_thread_.joinable()) {
         accept_thread_.join();
     }
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard<std::mutex> lock(workers_mu_);
+        to_join.swap(workers_);
+    }
+    for (auto& w : to_join) {
+        if (w.joinable()) w.join();
+    }
 }
 
 void TestHttpServer::accept_loop() {
     while (!stop_flag_.load()) {
+        const intptr_t lfd = listen_fd_;
+        if (lfd < 0) break;
+        const int ready = wait_readable(lfd, 25);
+        if (stop_flag_.load()) break;
+        if (ready == 0) continue;
+        if (ready < 0) break;
+
         sockaddr_in cli{};
         socklen_t cli_len = sizeof(cli);
 #ifdef _WIN32
-        SOCKET c = accept(static_cast<SOCKET>(listen_fd_), reinterpret_cast<sockaddr*>(&cli), &cli_len);
+        SOCKET c = accept(static_cast<SOCKET>(lfd), reinterpret_cast<sockaddr*>(&cli), &cli_len);
         if (c == INVALID_SOCKET) break;
         intptr_t cfd = static_cast<intptr_t>(c);
 #else
-        int cfd = accept(static_cast<int>(listen_fd_), reinterpret_cast<sockaddr*>(&cli), &cli_len);
+        int cfd = accept(static_cast<int>(lfd), reinterpret_cast<sockaddr*>(&cli), &cli_len);
         if (cfd < 0) break;
 #endif
-        std::thread(&TestHttpServer::handle_client, this, cfd).detach();
+        std::lock_guard<std::mutex> lock(workers_mu_);
+        if (!stop_flag_.load()) {
+            workers_.emplace_back(&TestHttpServer::handle_client, this, cfd);
+        } else {
+            close_sock(cfd);
+        }
     }
 }
 
@@ -158,6 +201,20 @@ void TestHttpServer::handle_client(intptr_t client_fd) {
     while (!stop_flag_.load()) {
         size_t hdr_end = std::string::npos;
         while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
+            if (stop_flag_.load()) {
+                close_sock(client_fd);
+                return;
+            }
+            const int ready = wait_readable(client_fd, 25);
+            if (stop_flag_.load()) {
+                close_sock(client_fd);
+                return;
+            }
+            if (ready == 0) continue;
+            if (ready < 0) {
+                close_sock(client_fd);
+                return;
+            }
 #ifdef _WIN32
             const int n = recv(static_cast<SOCKET>(client_fd), tmp, sizeof(tmp), 0);
 #else

@@ -334,6 +334,18 @@ Common curl-Compatible Options:
       --retry <num>             Max retries on transient errors
       --retry-delay <sec>       Delay between retries
       --retry-max-time <sec>    Max time budget for retries
+  -D, --dump-header <file>      Write response headers to file or '-'
+  -J, --remote-header-name      Use safe Content-Disposition server filename
+      --output-dir <dir>        Save downloaded files under directory
+      --create-dirs             Create missing local output directories
+      --no-clobber / --skip-existing / --remove-on-error / --out-null
+      --etag-save / --etag-compare <file>  ETag conditional caching
+  -z, --time-cond <time|file>   If-Modified-Since / If-Unmodified-Since
+      --socks4 / --socks4a / --socks5 / --socks5-hostname <host:port>
+      --pinnedpubkey <hash>     Pin peer public key / SHA-256 hash
+      --ca-native               Use OS native trust store
+      --url-query <k=v>         Percent-encoded URL query param
+  -g, --globoff                 Disable {} and [] URL glob expansion
   -Z, --parallel                Fetch multiple URLs concurrently
       --parallel-max <num>      Maximum concurrent transfers (default 50)
       --limit-rate <speed>      Throttle bandwidth (e.g. 500K, 2M)

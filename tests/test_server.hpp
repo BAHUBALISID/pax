@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -54,6 +55,8 @@ private:
     std::atomic<bool> stop_flag_{false};
     std::atomic<uint64_t> request_count_{0};
     std::thread accept_thread_;
+    std::mutex workers_mu_;
+    std::vector<std::thread> workers_;
 };
 
 } // namespace pax::testing

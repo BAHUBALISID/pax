@@ -24,6 +24,7 @@ using socklen_t = int;
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -97,10 +98,31 @@ bool generate_localhost_cert(GeneratedCert& out, const std::string& path) {
 void close_tls_fd(intptr_t fd) {
     if (fd < 0) return;
 #ifdef _WIN32
+    shutdown(static_cast<SOCKET>(fd), SD_BOTH);
     closesocket(static_cast<SOCKET>(fd));
 #else
+    ::shutdown(static_cast<int>(fd), SHUT_RDWR);
     ::close(static_cast<int>(fd));
 #endif
+}
+
+int wait_tls_readable(intptr_t fd, int timeout_ms) {
+    if (fd < 0) return -1;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+#ifdef _WIN32
+    FD_SET(static_cast<SOCKET>(fd), &rfds);
+    const int nfds = 0;
+#else
+    const int ifd = static_cast<int>(fd);
+    if (ifd >= FD_SETSIZE) return 1;
+    FD_SET(ifd, &rfds);
+    const int nfds = ifd + 1;
+#endif
+    timeval tv{};
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    return select(nfds, &rfds, nullptr, nullptr, &tv);
 }
 
 class LoopbackTlsServer {
@@ -154,6 +176,11 @@ public:
 
         worker_ = std::thread([this]() {
             while (!stop_.load()) {
+                const int ready = wait_tls_readable(fd_, 25);
+                if (stop_.load()) break;
+                if (ready == 0) continue;
+                if (ready < 0) break;
+
                 sockaddr_in cli{};
                 socklen_t clen = sizeof(cli);
 #ifdef _WIN32
