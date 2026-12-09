@@ -293,7 +293,7 @@ DNS cache sharing, compression negotiation, and idempotent transient retries).
 Common curl-Compatible Options:
   -X, --request <method>        Custom request method (GET, POST, PUT, DELETE, ...)
   -G, --get                     Put -d data into URL query string and use GET
-  -I, --head                    Fetch headers only (HEAD)
+  -I, --head                    Fetch and print headers only (HEAD)
   -i, --include                 Include response status and headers in output
   -H, --header <header/@file>   Pass custom header(s) to server
   -d, --data <data>             Send POST data (@file or @- supported)
@@ -569,7 +569,20 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
     bool json_mode = false;
     bool global_remote_name_all = false;
 
+    auto apply_json_headers = [&](Request& req) {
+        auto has_hdr = [&](std::string_view n) {
+            const auto low = to_lower_ascii(n);
+            for (const auto& h : req.headers) {
+                if (to_lower_ascii(h.name) == low) return true;
+            }
+            return false;
+        };
+        if (!has_hdr("Content-Type")) req.headers.push_back({"Content-Type", "application/json"});
+        if (!has_hdr("Accept")) req.headers.push_back({"Accept", "application/json"});
+    };
+
     auto flush_section = [&]() -> bool {
+        if (json_mode) apply_json_headers(current);
         if (pending_urls.empty()) {
             if (!current.url.empty()) {
                 completed_sections.push_back(current);
@@ -674,8 +687,14 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
                 current.get_with_data = true;
             } else if (opt == "--head") {
                 current.head_only = true;
+                current.include_headers_in_output = true;
+            } else if (opt == "--no-head") {
+                current.head_only = false;
+                current.include_headers_in_output = false;
             } else if (opt == "--include" || opt == "--show-headers") {
                 current.include_headers_in_output = true;
+            } else if (opt == "--no-include") {
+                current.include_headers_in_output = false;
             } else if (opt == "--header") {
                 std::string hv;
                 if (!get_val(hv)) return opts;
@@ -1268,7 +1287,10 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
                 switch (ch) {
                     case 'X': if (!take_short_val(current.method)) return opts; break;
                     case 'G': current.get_with_data = true; break;
-                    case 'I': current.head_only = true; break;
+                    case 'I':
+                        current.head_only = true;
+                        current.include_headers_in_output = true;
+                        break;
                     case 'i': current.include_headers_in_output = true; break;
                     case 'L': current.follow_redirects = true; break;
                     case 'k': current.tls.insecure_explicit = true; break;
@@ -1426,33 +1448,8 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
             continue;
         }
 
-        // Apply --json default headers before flushing section
-        if (json_mode) {
-            auto has_hdr = [&](std::string_view n) {
-                const auto low = to_lower_ascii(n);
-                for (const auto& h : current.headers) {
-                    if (to_lower_ascii(h.name) == low) return true;
-                }
-                return false;
-            };
-            if (!has_hdr("Content-Type")) current.headers.push_back({"Content-Type", "application/json"});
-            if (!has_hdr("Accept")) current.headers.push_back({"Accept", "application/json"});
-        }
-
         // Positional URL argument
         pending_urls.push_back(normalize_url_input(arg));
-    }
-
-    if (json_mode) {
-        auto has_hdr = [&](std::string_view n) {
-            const auto low = to_lower_ascii(n);
-            for (const auto& h : current.headers) {
-                if (to_lower_ascii(h.name) == low) return true;
-            }
-            return false;
-        };
-        if (!has_hdr("Content-Type")) current.headers.push_back({"Content-Type", "application/json"});
-        if (!has_hdr("Accept")) current.headers.push_back({"Accept", "application/json"});
     }
 
     if (!flush_section()) return opts;

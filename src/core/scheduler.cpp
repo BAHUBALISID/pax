@@ -181,7 +181,6 @@ std::vector<Response> TransferScheduler::execute_many(
 
             // Finalize Execution Graph, Intelligence feedback, Diagnostics, Plugins & Metrics
             if (item.plan.effective_request.fail_on_http_error &&
-                !item.plan.effective_request.fail_with_body &&
                 res.ok() && res.http_status >= 400) {
                 res.status = StatusCode::ProtocolError;
                 res.error_message = "HTTP error response " + std::to_string(res.http_status) + " (--fail)";

@@ -162,3 +162,37 @@ TEST(CliParserTest, ParsesExtendedCurlOptions) {
     EXPECT_TRUE(r.trace_time);
     EXPECT_EQ(r.url, "https://example.com/target");
 }
+
+TEST(CliParserTest, HeadImpliesIncludeHeadersAndSupportsNegativeTogglesAndJsonNext) {
+    auto head_opts = ArgParser::parse({"-I", "https://example.com"}, false);
+    EXPECT_TRUE(head_opts.error_message.empty());
+    ASSERT_EQ(head_opts.requests.size(), 1u);
+    EXPECT_TRUE(head_opts.requests[0].head_only);
+    EXPECT_TRUE(head_opts.requests[0].include_headers_in_output);
+
+    auto no_inc = ArgParser::parse({"--head", "--no-include", "https://example.com"}, false);
+    EXPECT_TRUE(no_inc.error_message.empty());
+    ASSERT_EQ(no_inc.requests.size(), 1u);
+    EXPECT_TRUE(no_inc.requests[0].head_only);
+    EXPECT_FALSE(no_inc.requests[0].include_headers_in_output);
+
+    auto no_head = ArgParser::parse({"-I", "--no-head", "https://example.com"}, false);
+    EXPECT_TRUE(no_head.error_message.empty());
+    ASSERT_EQ(no_head.requests.size(), 1u);
+    EXPECT_FALSE(no_head.requests[0].head_only);
+    EXPECT_FALSE(no_head.requests[0].include_headers_in_output);
+
+    auto next_json = ArgParser::parse({
+        "--json", "{\"ok\":true}", "--url", "https://example.com/a",
+        "--next",
+        "https://example.com/b"
+    }, false);
+    EXPECT_TRUE(next_json.error_message.empty());
+    ASSERT_EQ(next_json.requests.size(), 2u);
+    bool has_ct = false;
+    for (const auto& h : next_json.requests[0].headers) {
+        if (h.name == "Content-Type" && h.value == "application/json") has_ct = true;
+    }
+    EXPECT_TRUE(has_ct);
+    EXPECT_TRUE(next_json.requests[1].headers.empty());
+}

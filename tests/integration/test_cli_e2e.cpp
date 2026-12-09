@@ -226,3 +226,55 @@ TEST(CliE2ETest, SupportsGlobsResumeOutputDirDumpHeaderHeaderJsonAndUnsafeHeader
 
     std::filesystem::remove_all(base_tmp);
 }
+
+TEST(CliE2ETest, HeadFlagPrintsHeadersLikeCurlAndFailWithBodyReturnsErrorWithBody) {
+    TestHttpServer server([](const HttpTestRequest& req) -> HttpTestResponse {
+        if (req.target == "/head-check") {
+            return {200, "OK", {{"X-Method-Seen", req.method}, {"X-Server", "pax-test"}}, "", 0, false};
+        }
+        if (req.target == "/err-body") {
+            return {500, "Internal Server Error", {}, "{\"error\":\"boom\"}", 0, false};
+        }
+        return {404, "Not Found", {}, "", 0, false};
+    });
+
+    // -I alone must both send HEAD and print response headers to stdout (matching curl -I)
+    {
+        std::string out, err;
+        int rc = run_cli({"-I", server.base_url() + "/head-check"}, out, err);
+        EXPECT_EQ(rc, 0) << err;
+        EXPECT_NE(out.find("HTTP/1.1 200 OK"), std::string::npos);
+        EXPECT_NE(out.find("X-Method-Seen: HEAD"), std::string::npos);
+    }
+
+    // -iI must print the status line ONCE, not duplicated
+    {
+        std::string out, err;
+        int rc = run_cli({"-iI", server.base_url() + "/head-check"}, out, err);
+        EXPECT_EQ(rc, 0) << err;
+        const auto first = out.find("HTTP/1.1 200 OK");
+        ASSERT_NE(first, std::string::npos);
+        EXPECT_EQ(out.find("HTTP/1.1 200 OK", first + 1), std::string::npos);
+    }
+
+    // -I --no-include sends HEAD without printing headers
+    {
+        std::string out, err;
+        int rc = run_cli({"-I", "--no-include", "-w", "%{http_code}", server.base_url() + "/head-check"}, out, err);
+        EXPECT_EQ(rc, 0) << err;
+        EXPECT_EQ(out, "200");
+    }
+
+    // --fail exits 22 without printing body; --fail-with-body exits 22 WITH body
+    {
+        std::string out, err;
+        int fail_rc = run_cli({"-f", server.base_url() + "/err-body"}, out, err);
+        EXPECT_EQ(fail_rc, 22);
+        EXPECT_TRUE(out.empty());
+
+        std::string out2, err2;
+        int fwb_rc = run_cli({"--fail-with-body", server.base_url() + "/err-body"}, out2, err2);
+        EXPECT_EQ(fwb_rc, 22);
+        EXPECT_EQ(out2, "{\"error\":\"boom\"}");
+    }
+}
