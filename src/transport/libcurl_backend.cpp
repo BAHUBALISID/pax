@@ -294,6 +294,7 @@ Error configure_easy_handle(CURL* easy, CURLSH* share, TransferContext* ctx, con
     ctx->easy = easy;
     ctx->req = &req;
     curl_easy_setopt(easy, CURLOPT_SHARE, share);
+    curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, ctx->errbuf.data());
     curl_easy_setopt(easy, CURLOPT_PRIVATE, ctx);
 

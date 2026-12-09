@@ -12,6 +12,7 @@
 using socklen_t = int;
 #else
 #include <arpa/inet.h>
+#include <csignal>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -53,14 +54,16 @@ int wait_readable(intptr_t fd, int timeout_ms) {
     return select(nfds, &rfds, nullptr, nullptr, &tv);
 }
 
-#ifdef _WIN32
-std::once_flag g_wsa_once;
-#endif
+std::once_flag g_sockets_once;
 void ensure_sockets_init() {
 #ifdef _WIN32
-    std::call_once(g_wsa_once, []() {
+    std::call_once(g_sockets_once, []() {
         WSADATA wsa{};
         WSAStartup(MAKEWORD(2, 2), &wsa);
+    });
+#else
+    std::call_once(g_sockets_once, []() {
+        std::signal(SIGPIPE, SIG_IGN);
     });
 #endif
 }
@@ -71,7 +74,11 @@ bool send_all(intptr_t fd, const char* data, size_t len) {
 #ifdef _WIN32
         const int n = send(static_cast<SOCKET>(fd), data + sent, static_cast<int>(len - sent), 0);
 #else
+#ifdef MSG_NOSIGNAL
+        const ssize_t n = ::send(static_cast<int>(fd), data + sent, len - sent, MSG_NOSIGNAL);
+#else
         const ssize_t n = ::send(static_cast<int>(fd), data + sent, len - sent, 0);
+#endif
 #endif
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);

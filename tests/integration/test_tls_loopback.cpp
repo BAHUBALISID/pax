@@ -23,6 +23,7 @@
 using socklen_t = int;
 #else
 #include <arpa/inet.h>
+#include <csignal>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -32,6 +33,12 @@ using socklen_t = int;
 namespace {
 
 using namespace pax;
+
+#ifndef _WIN32
+struct IgnoreSigpipeForTests {
+    IgnoreSigpipeForTests() { std::signal(SIGPIPE, SIG_IGN); }
+} g_ignore_sigpipe_for_tests;
+#endif
 
 struct GeneratedCert {
     EVP_PKEY* pkey = nullptr;
