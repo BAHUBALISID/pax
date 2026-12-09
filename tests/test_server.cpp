@@ -30,7 +30,9 @@ void close_sock(intptr_t fd) {
 #endif
 }
 
+#ifdef _WIN32
 std::once_flag g_wsa_once;
+#endif
 void ensure_sockets_init() {
 #ifdef _WIN32
     std::call_once(g_wsa_once, []() {

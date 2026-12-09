@@ -126,3 +126,103 @@ TEST(CliE2ETest, ReadsConfigFileAndReturnsErrorOnUnknownFlag) {
     int bad_rc = run_cli({"--totally-invalid-flag", server.base_url()}, out, err);
     EXPECT_EQ(bad_rc, 2);
 }
+
+TEST(CliE2ETest, SupportsGlobsResumeOutputDirDumpHeaderHeaderJsonAndUnsafeHeaderRejection) {
+    TestHttpServer server([](const HttpTestRequest& req) -> HttpTestResponse {
+        if (req.target.rfind("/item", 0) == 0) {
+            return {200, "OK", {{"X-Item", req.target}}, req.target, 0, false};
+        }
+        if (req.target == "/download.bin") {
+            const std::string full = "PART1-PART2";
+            const std::string rng = req.header("Range");
+            if (rng == "bytes=6-") {
+                return {206, "Partial Content",
+                        {{"X-Resumed", "yes"}, {"Content-Range", "bytes 6-10/11"}},
+                        full.substr(6), 0, false};
+            }
+            return {200, "OK", {}, full, 0, false};
+        }
+        if (req.target == "/safe-disp") {
+            return {200, "OK", {{"Content-Disposition", "attachment; filename=\"clean.txt\""}}, "cd-ok", 0, false};
+        }
+        if (req.target == "/evil-disp") {
+            return {200, "OK", {{"Content-Disposition", "attachment; filename=\"../../pwned.txt\""}}, "bad", 0, false};
+        }
+        return {404, "Not Found", {}, "", 0, false};
+    });
+
+    const auto base_tmp = std::filesystem::temp_directory_path() / "pax_e2e_adv";
+    std::filesystem::remove_all(base_tmp);
+    std::filesystem::create_directories(base_tmp);
+
+    // 1. Parallel URL globbing + write-out header_json + scheme
+    {
+        std::string out, err;
+        int rc = run_cli({
+            "-Z", "--parallel-max", "4",
+            "-w", "|%{scheme}:%{http_code}:%{header_json}",
+            server.base_url() + "/item[1-3]"
+        }, out, err);
+        EXPECT_EQ(rc, 0) << err;
+        EXPECT_NE(out.find("/item1"), std::string::npos);
+        EXPECT_NE(out.find("/item2"), std::string::npos);
+        EXPECT_NE(out.find("/item3"), std::string::npos);
+        EXPECT_NE(out.find("\"x-item\":\"/item1\""), std::string::npos);
+        EXPECT_NE(out.find("http:200"), std::string::npos);
+    }
+
+    // 2. Resumable download (-C -) + -D dump-header + --output-dir + --create-dirs
+    {
+        const auto sub_dir = base_tmp / "nested";
+        std::filesystem::create_directories(sub_dir);
+        const auto partial_file = sub_dir / "part.bin";
+        {
+            std::ofstream ofs(partial_file, std::ios::binary);
+            ofs << "PART1-";
+        }
+        const auto dump_hdrs = (base_tmp / "dumped_headers.txt").string();
+        std::string out, err;
+        int rc = run_cli({
+            "-C", "-",
+            "-D", dump_hdrs,
+            "--output-dir", sub_dir.string(),
+            "-o", "part.bin",
+            server.base_url() + "/download.bin"
+        }, out, err);
+        EXPECT_EQ(rc, 0) << err;
+
+        std::ifstream ifs(partial_file, std::ios::binary);
+        std::string assembled((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        EXPECT_EQ(assembled, "PART1-PART2");
+
+        std::ifstream hfs(dump_hdrs);
+        std::string hdr_txt((std::istreambuf_iterator<char>(hfs)), std::istreambuf_iterator<char>());
+        EXPECT_NE(hdr_txt.find("206 Partial Content"), std::string::npos);
+
+        // --no-clobber rejects overwriting existing file
+        int clobber_rc = run_cli({
+            "--no-clobber", "--output-dir", sub_dir.string(), "-o", "part.bin",
+            server.base_url() + "/download.bin"
+        }, out, err);
+        EXPECT_NE(clobber_rc, 0);
+    }
+
+    // 3. Content-Disposition (-J) allows clean basename and rejects path traversal!
+    {
+        std::string out, err;
+        int ok_rc = run_cli({
+            "-J", "--output-dir", (base_tmp / "created_out").string(), "--create-dirs",
+            server.base_url() + "/safe-disp"
+        }, out, err);
+        EXPECT_EQ(ok_rc, 0) << err;
+        EXPECT_TRUE(std::filesystem::exists(base_tmp / "created_out" / "clean.txt"));
+
+        int evil_rc = run_cli({
+            "-J", "--output-dir", (base_tmp / "created_out").string(),
+            server.base_url() + "/evil-disp"
+        }, out, err);
+        EXPECT_NE(evil_rc, 0);
+    }
+
+    std::filesystem::remove_all(base_tmp);
+}

@@ -74,8 +74,21 @@ enum class IpResolveMode {
 
 enum class TlsVersion {
     Default,
+    Tls1_0,
+    Tls1_1,
     Tls1_2,
     Tls1_3
+};
+
+enum class ProxyType {
+    Auto,
+    Http,
+    Http1_0,
+    Https,
+    Socks4,
+    Socks4a,
+    Socks5,
+    Socks5Hostname
 };
 
 enum class AuthScheme {
@@ -100,6 +113,7 @@ struct FormPart {
     std::string content_type;
     std::string filename;
     bool is_file = false;
+    bool allow_file_syntax = true; // false for --form-string
 };
 
 struct TlsConfig {
@@ -110,18 +124,42 @@ struct TlsConfig {
     std::optional<TlsVersion> max_version;
     std::string ca_bundle_path;
     std::string ca_path;
+    bool ca_native = false;
     std::string client_cert_path;
+    std::string cert_type;
     std::string client_key_path;
+    std::string key_type;
     std::string client_key_password;
+    std::string pinned_pubkey;
+    std::string crl_file;
+    std::string ciphers;
+    std::string tls13_ciphers;
+    std::string curves;
+    bool verify_status = false;
+    bool no_alpn = false;
+    bool no_sessionid = false;
+    bool false_start = false;
+    bool tls_earlydata = false;
+    std::string hsts_file;
+    std::string alt_svc_file;
     bool enable_session_reuse = true;
 };
 
 struct ProxyConfig {
     std::string url;
+    ProxyType type = ProxyType::Auto;
+    std::string preproxy;
     std::string username;
     std::string password;
+    AuthScheme auth_scheme = AuthScheme::None;
     std::string no_proxy;
     bool http_tunnel = false;
+    bool suppress_connect_headers = false;
+    std::vector<Header> headers;
+    std::string ca_bundle_path;
+    std::string ca_path;
+    bool insecure = false;
+    bool proxy_http2 = false;
 };
 
 struct AuthConfig {
@@ -129,6 +167,11 @@ struct AuthConfig {
     std::string username;
     std::string password;
     std::string bearer_token;
+    std::string aws_sigv4;
+    int netrc_mode = 0; // 0=off, 1=optional, 2=required
+    std::string netrc_file;
+    std::string delegation;
+    std::string service_name;
 };
 
 struct CookieConfig {
@@ -150,6 +193,7 @@ struct TimingBreakdown {
     int64_t connect_us = 0;
     int64_t tls_us = 0;
     int64_t pretransfer_us = 0;
+    int64_t redirect_us = 0;
     int64_t ttfb_us = 0;
     int64_t total_us = 0;
     int64_t transfer_us() const noexcept {
@@ -192,8 +236,10 @@ struct DiagnosticReport {
 struct Request {
     std::string url;
     std::string method; // Empty -> GET (or HEAD if head_only, or POST if body/form given)
+    std::string request_target;
     bool head_only = false;
     bool get_with_data = false;
+    std::vector<std::string> url_queries;
 
     std::vector<Header> headers;
     std::optional<std::string> user_agent;
@@ -204,10 +250,12 @@ struct Request {
     bool has_explicit_body = false;
     std::vector<FormPart> form_parts;
     std::string upload_file_path;
+    bool append_upload = false;
 
     bool follow_redirects = false;
     bool location_trusted = false;
     int max_redirects = 50;
+    unsigned int post_redir_mask = 0; // bit 1: 301, bit 2: 302, bit 4: 303
 
     TlsConfig tls;
     ProxyConfig proxy;
@@ -216,9 +264,27 @@ struct Request {
     RetryConfig retry;
 
     HttpVersionPreference http_version = HttpVersionPreference::Auto;
+    bool http2_prior_knowledge = false;
+    bool http09_allowed = false;
+    bool raw_http = false;
+    bool path_as_is = false;
+    bool ignore_content_length = false;
+
     IpResolveMode ip_resolve = IpResolveMode::Any;
     std::vector<std::string> resolve_entries;    // host:port:addr
     std::vector<std::string> connect_to_entries; // host1:port1:host2:port2
+    std::string dns_servers;
+    std::string doh_url;
+    bool doh_insecure = false;
+    std::string interface_name;
+    long local_port = 0;
+    long local_port_range = 0;
+    std::string unix_socket_path;
+    std::string abstract_unix_socket_path;
+
+    std::string allowed_protocols;
+    std::string allowed_redir_protocols;
+    std::string proto_default;
 
     std::optional<bool> compressed; // nullopt -> Intelligence Engine default
     std::string range;
@@ -226,8 +292,42 @@ struct Request {
 
     int64_t connect_timeout_ms = 0;
     int64_t max_time_ms = 0;
+    int64_t expect100_timeout_ms = 0;
     int64_t max_recv_speed_bps = 0;
     int64_t max_send_speed_bps = 0;
+    int64_t low_speed_limit_bps = 0;
+    int64_t low_speed_time_sec = 0;
+    int64_t max_filesize_bytes = 0;
+    int64_t happy_eyeballs_timeout_ms = -1;
+
+    bool tcp_nodelay = true;
+    bool tcp_fastopen = false;
+    bool no_keepalive = false;
+    int64_t keepalive_time_sec = 0;
+    int64_t keepalive_cnt = 0;
+
+    int time_condition = 0; // 0=none, 1=If-Modified-Since, 2=If-Unmodified-Since
+    int64_t time_value_epoch = 0;
+    bool remote_time = false;
+    std::string etag_save_path;
+    std::string etag_compare_path;
+
+    // Extended protocol options (FTP/Mail/SSH)
+    std::optional<bool> ftp_pasv;
+    std::string ftp_port;
+    bool ftp_create_dirs = false;
+    bool ftp_ssl_control = false;
+    bool ssl_reqd = false;
+    bool list_only = false;
+    bool use_ascii = false;
+    std::vector<std::string> quote_commands;
+    std::string mail_from;
+    std::vector<std::string> mail_rcpt;
+    std::string mail_auth;
+    bool mail_rcpt_allowfails = false;
+    std::string ssh_knownhosts;
+    std::string ssh_hostpubsha256;
+    std::string ssh_pubkey;
 
     bool fail_on_http_error = false;
     bool fail_with_body = false;
@@ -239,7 +339,17 @@ struct Request {
     std::string trace_file;
 
     std::string output_path;
+    std::string output_dir;
+    std::string dump_header_path;
+    bool create_dirs = false;
     bool remote_name = false;
+    bool remote_header_name = false;
+    bool no_clobber = false;
+    bool skip_existing = false;
+    bool remove_on_error = false;
+    bool out_null = false;
+    bool unbuffered = false;
+    bool globoff = false;
 
     // Optional streaming write callback (used by scheduler / large downloads)
     std::function<size_t(const uint8_t* data, size_t len)> stream_sink;
@@ -252,11 +362,22 @@ struct Response {
     long native_error_code = 0;
 
     long http_status = 0;
+    long connect_code = 0;
+    std::string effective_method;
     std::string http_version_used;
+    std::string scheme_used;
     std::string effective_url;
+    std::string redirect_url;
     std::string remote_ip;
     long remote_port = 0;
+    std::string local_ip;
+    long local_port = 0;
+    long num_connects = 0;
     long redirect_count = 0;
+    long ssl_verify_result = 0;
+    int64_t filetime_epoch = -1;
+    uint64_t size_header = 0;
+    uint64_t size_request = 0;
     std::string tls_version_used;
     std::string tls_cipher;
 

@@ -74,3 +74,91 @@ TEST(CliParserTest, RejectsUnknownFlagsAndMalformedHeaders) {
     auto missing_arg = ArgParser::parse({"-X"}, false);
     EXPECT_FALSE(missing_arg.error_message.empty());
 }
+
+TEST(CliParserTest, ExpandsUrlGlobsAndPreservesIpv6LiteralsAndGloboff) {
+    auto opts = ArgParser::parse({
+        "https://api.example.com/{v1,v2}/items/[01-03]"
+    }, false);
+    EXPECT_TRUE(opts.error_message.empty()) << opts.error_message;
+    ASSERT_EQ(opts.requests.size(), 6u);
+    EXPECT_EQ(opts.requests[0].url, "https://api.example.com/v1/items/01");
+    EXPECT_EQ(opts.requests[5].url, "https://api.example.com/v2/items/03");
+
+    auto char_opts = ArgParser::parse({"https://example.com/[a-e:2]"}, false);
+    ASSERT_EQ(char_opts.requests.size(), 3u);
+    EXPECT_EQ(char_opts.requests[0].url, "https://example.com/a");
+    EXPECT_EQ(char_opts.requests[1].url, "https://example.com/c");
+    EXPECT_EQ(char_opts.requests[2].url, "https://example.com/e");
+
+    auto ipv6_opts = ArgParser::parse({"https://[::1]:8443/status"}, false);
+    EXPECT_TRUE(ipv6_opts.error_message.empty());
+    ASSERT_EQ(ipv6_opts.requests.size(), 1u);
+    EXPECT_EQ(ipv6_opts.requests[0].url, "https://[::1]:8443/status");
+
+    auto off_opts = ArgParser::parse({"-g", "https://example.com/{a,b}/[1-2]"}, false);
+    EXPECT_TRUE(off_opts.error_message.empty());
+    ASSERT_EQ(off_opts.requests.size(), 1u);
+    EXPECT_EQ(off_opts.requests[0].url, "https://example.com/{a,b}/[1-2]");
+
+    auto bad_glob = ArgParser::parse({"https://example.com/{unclosed"}, false);
+    EXPECT_FALSE(bad_glob.error_message.empty());
+}
+
+TEST(CliParserTest, ParsesExtendedCurlOptions) {
+    auto opts = ArgParser::parse({
+        "-D", "hdrs.txt", "-J",
+        "--output-dir", "downloads",
+        "--create-dirs",
+        "--no-clobber",
+        "--remove-on-error",
+        "--socks5-hostname", "127.0.0.1:1080",
+        "--proxy-basic",
+        "--proxy-header", "X-Proxy: yes",
+        "--pinnedpubkey", "sha256//abc=",
+        "--ca-native",
+        "--http2-prior-knowledge",
+        "--post301", "--post302",
+        "--url-query", "q=hello world",
+        "--form-string", "raw=@not_a_file",
+        "--dns-servers", "1.1.1.1",
+        "--tcp-fastopen",
+        "--max-filesize", "10M",
+        "-Y", "1K", "-y", "10",
+        "--etag-save", "etag.txt",
+        "--etag-compare", "etag.txt",
+        "--trace-time",
+        "--fail-early",
+        "--url", "https://example.com/target"
+    }, false);
+
+    EXPECT_TRUE(opts.error_message.empty()) << opts.error_message;
+    EXPECT_TRUE(opts.fail_early);
+    ASSERT_EQ(opts.requests.size(), 1u);
+    const auto& r = opts.requests[0];
+    EXPECT_EQ(r.dump_header_path, "hdrs.txt");
+    EXPECT_TRUE(r.remote_header_name);
+    EXPECT_EQ(r.output_dir, "downloads");
+    EXPECT_TRUE(r.create_dirs);
+    EXPECT_TRUE(r.no_clobber);
+    EXPECT_TRUE(r.remove_on_error);
+    EXPECT_EQ(r.proxy.type, ProxyType::Socks5Hostname);
+    EXPECT_EQ(r.proxy.auth_scheme, AuthScheme::Basic);
+    ASSERT_EQ(r.proxy.headers.size(), 1u);
+    EXPECT_EQ(r.tls.pinned_pubkey, "sha256//abc=");
+    EXPECT_TRUE(r.tls.ca_native);
+    EXPECT_TRUE(r.http2_prior_knowledge);
+    EXPECT_EQ(r.post_redir_mask, 3u);
+    ASSERT_EQ(r.url_queries.size(), 1u);
+    ASSERT_EQ(r.form_parts.size(), 1u);
+    EXPECT_FALSE(r.form_parts[0].allow_file_syntax);
+    EXPECT_EQ(r.form_parts[0].value, "@not_a_file");
+    EXPECT_EQ(r.dns_servers, "1.1.1.1");
+    EXPECT_TRUE(r.tcp_fastopen);
+    EXPECT_EQ(r.max_filesize_bytes, 10LL * 1024LL * 1024LL);
+    EXPECT_EQ(r.low_speed_limit_bps, 1024);
+    EXPECT_EQ(r.low_speed_time_sec, 10);
+    EXPECT_EQ(r.etag_save_path, "etag.txt");
+    EXPECT_EQ(r.etag_compare_path, "etag.txt");
+    EXPECT_TRUE(r.trace_time);
+    EXPECT_EQ(r.url, "https://example.com/target");
+}

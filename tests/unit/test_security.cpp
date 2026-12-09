@@ -111,3 +111,22 @@ TEST(SecurityValidatorTest, SafeRemoteFilenameRejectsTraversal) {
     EXPECT_FALSE(SecurityValidator::derive_safe_remote_filename("https://example.com/").ok());
     EXPECT_FALSE(SecurityValidator::derive_safe_remote_filename("https://example.com/bad\\file").ok());
 }
+
+TEST(SecurityValidatorTest, ContentDispositionFilenameRejectsTraversal) {
+    auto ok1 = SecurityValidator::extract_safe_content_disposition_filename(
+        "attachment; filename=\"invoice_2026.pdf\"");
+    ASSERT_TRUE(ok1.ok());
+    EXPECT_EQ(*ok1.value, "invoice_2026.pdf");
+
+    auto ok2 = SecurityValidator::extract_safe_content_disposition_filename(
+        "attachment; filename*=UTF-8''my%20report.csv");
+    ASSERT_TRUE(ok2.ok());
+    EXPECT_EQ(*ok2.value, "my report.csv");
+
+    EXPECT_EQ(SecurityValidator::extract_safe_content_disposition_filename(
+                  "attachment; filename=\"../../../etc/passwd\"").error.code,
+              StatusCode::SecurityViolation);
+    EXPECT_EQ(SecurityValidator::extract_safe_content_disposition_filename(
+                  "attachment; filename=\"C:\\evil.exe\"").error.code,
+              StatusCode::SecurityViolation);
+}

@@ -43,6 +43,10 @@ public:
     /// Derives a safe local filename for `-O` (`--remote-name`), stripping traversal and directory components.
     [[nodiscard]] static Result<std::string> derive_safe_remote_filename(std::string_view url);
 
+    /// Parses and validates a `Content-Disposition` header filename for `-J` (`--remote-header-name`),
+    /// stripping traversal (`..`), slashes, drive prefixes, and control bytes.
+    [[nodiscard]] static Result<std::string> extract_safe_content_disposition_filename(std::string_view header_val);
+
     /// Returns true if moving from `from_url` to `to_url` crosses scheme/host/port origin boundaries.
     [[nodiscard]] static bool is_cross_origin_redirect(std::string_view from_url, std::string_view to_url);
 

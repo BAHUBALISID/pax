@@ -377,6 +377,72 @@ Result<std::string> SecurityValidator::derive_safe_remote_filename(std::string_v
     return Result<std::string>::success(std::move(base));
 }
 
+Result<std::string> SecurityValidator::extract_safe_content_disposition_filename(std::string_view header_val) {
+    if (header_val.empty()) {
+        return Result<std::string>::failure(StatusCode::InvalidArgument, "Empty Content-Disposition header");
+    }
+    const std::string lower = to_lower_ascii(header_val);
+    std::string extracted;
+
+    auto extract_param = [&](std::string_view key) -> std::string {
+        const size_t pos = lower.find(key);
+        if (pos == std::string::npos) return {};
+        size_t val_start = pos + key.size();
+        while (val_start < header_val.size() && std::isspace(static_cast<unsigned char>(header_val[val_start]))) {
+            ++val_start;
+        }
+        if (val_start >= header_val.size()) return {};
+        if (header_val[val_start] == '"') {
+            ++val_start;
+            const size_t q = header_val.find('"', val_start);
+            if (q == std::string_view::npos) return {};
+            return std::string(header_val.substr(val_start, q - val_start));
+        }
+        size_t end = header_val.find(';', val_start);
+        if (end == std::string_view::npos) end = header_val.size();
+        return trim_ascii(header_val.substr(val_start, end - val_start));
+    };
+
+    extracted = extract_param("filename*=");
+    if (!extracted.empty()) {
+        // Handle RFC 5987 charset''encoded_name
+        const auto quote2 = extracted.find("''");
+        if (quote2 != std::string::npos) {
+            extracted = extracted.substr(quote2 + 2);
+        }
+        std::string decoded;
+        for (size_t i = 0; i < extracted.size(); ++i) {
+            if (extracted[i] == '%' && i + 2 < extracted.size() &&
+                std::isxdigit(static_cast<unsigned char>(extracted[i + 1])) &&
+                std::isxdigit(static_cast<unsigned char>(extracted[i + 2]))) {
+                auto hex = [](char c) -> int {
+                    if (c >= '0' && c <= '9') return c - '0';
+                    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                    return c - 'A' + 10;
+                };
+                decoded.push_back(static_cast<char>((hex(extracted[i + 1]) << 4) | hex(extracted[i + 2])));
+                i += 2;
+            } else {
+                decoded.push_back(extracted[i]);
+            }
+        }
+        extracted = std::move(decoded);
+    } else {
+        extracted = extract_param("filename=");
+    }
+
+    if (extracted.empty() || extracted == "." || extracted == ".." ||
+        extracted.find('/') != std::string::npos ||
+        extracted.find('\\') != std::string::npos ||
+        extracted.find(':') != std::string::npos ||
+        has_crlf_or_null(extracted)) {
+        return Result<std::string>::failure(
+            StatusCode::SecurityViolation,
+            "Unsafe Content-Disposition filename rejected to prevent path traversal");
+    }
+    return Result<std::string>::success(std::move(extracted));
+}
+
 bool SecurityValidator::is_cross_origin_redirect(std::string_view from_url, std::string_view to_url) {
     const auto a = parse_origin(from_url);
     const auto b = parse_origin(to_url);

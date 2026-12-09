@@ -10,8 +10,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -71,7 +74,10 @@ StatusCode map_curl_code(CURLcode code, long os_err, const std::string& errbuf) 
         case CURLE_HTTP3:
         case CURLE_WEIRD_SERVER_REPLY:
         case CURLE_TOO_MANY_REDIRECTS:
+        case CURLE_RANGE_ERROR:
             return StatusCode::ProtocolError;
+        case CURLE_FILESIZE_EXCEEDED:
+            return StatusCode::IoError;
         case CURLE_ABORTED_BY_CALLBACK:
             return StatusCode::Cancelled;
         case CURLE_UNSUPPORTED_PROTOCOL:
@@ -94,8 +100,11 @@ struct TransferContext {
     Response res;
     std::array<char, CURL_ERROR_SIZE> errbuf{};
     struct curl_slist* header_list = nullptr;
+    struct curl_slist* proxy_header_list = nullptr;
     struct curl_slist* resolve_list = nullptr;
     struct curl_slist* connect_to_list = nullptr;
+    struct curl_slist* quote_list = nullptr;
+    struct curl_slist* mail_rcpt_list = nullptr;
     curl_mime* mime = nullptr;
     FILE* upload_fp = nullptr;
     std::string effective_url_built;
@@ -103,8 +112,11 @@ struct TransferContext {
 
     ~TransferContext() {
         if (header_list) curl_slist_free_all(header_list);
+        if (proxy_header_list) curl_slist_free_all(proxy_header_list);
         if (resolve_list) curl_slist_free_all(resolve_list);
         if (connect_to_list) curl_slist_free_all(connect_to_list);
+        if (quote_list) curl_slist_free_all(quote_list);
+        if (mail_rcpt_list) curl_slist_free_all(mail_rcpt_list);
         if (mime) curl_mime_free(mime);
         if (upload_fp) std::fclose(upload_fp);
     }
@@ -184,12 +196,31 @@ int xfer_progress_cb(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off
     return 0;
 }
 
+std::string format_trace_timestamp() {
+    const auto now = std::chrono::system_clock::now();
+    const auto secs = std::chrono::time_point_cast<std::chrono::seconds>(now);
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now - secs).count();
+    const std::time_t tt = std::chrono::system_clock::to_time_t(secs);
+    std::tm tm_local{};
+#ifdef _WIN32
+    localtime_s(&tm_local, &tt);
+#else
+    localtime_r(&tt, &tm_local);
+#endif
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d.%06lld ",
+                  tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec,
+                  static_cast<long long>(us));
+    return std::string(buf);
+}
+
 int debug_trace_cb(CURL*, curl_infotype type, char* data, size_t size, void* userptr) {
     auto* ctx = static_cast<TransferContext*>(userptr);
     if (!ctx || !data || size == 0) return 0;
     if (type == CURLINFO_TEXT || type == CURLINFO_HEADER_IN || type == CURLINFO_HEADER_OUT) {
         const char* prefix = (type == CURLINFO_HEADER_OUT) ? "> "
                            : (type == CURLINFO_HEADER_IN) ? "< " : "* ";
+        const std::string ts = (ctx->req && ctx->req->trace_time) ? format_trace_timestamp() : std::string{};
         std::string_view block(data, size);
         size_t pos = 0;
         while (pos < block.size()) {
@@ -199,7 +230,7 @@ int debug_trace_cb(CURL*, curl_infotype type, char* data, size_t size, void* use
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
             if (!line.empty()) {
                 ctx->res.trace_lines.push_back(
-                    security::SecurityValidator::redact_trace_line(std::string(prefix) + line));
+                    ts + security::SecurityValidator::redact_trace_line(std::string(prefix) + line));
             }
             if (nl == std::string_view::npos) break;
             pos = nl + 1;
@@ -208,8 +239,9 @@ int debug_trace_cb(CURL*, curl_infotype type, char* data, size_t size, void* use
     return 0;
 }
 
-long map_http_version_opt(HttpVersionPreference pref) {
-    switch (pref) {
+long map_http_version_opt(const Request& req) {
+    if (req.http2_prior_knowledge) return CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE;
+    switch (req.http_version) {
         case HttpVersionPreference::Http1_0: return CURL_HTTP_VERSION_1_0;
         case HttpVersionPreference::Http1_1: return CURL_HTTP_VERSION_1_1;
         case HttpVersionPreference::Http2: return CURL_HTTP_VERSION_2_0;
@@ -218,6 +250,33 @@ long map_http_version_opt(HttpVersionPreference pref) {
         case HttpVersionPreference::Http3Only: return CURL_HTTP_VERSION_3ONLY;
         case HttpVersionPreference::Auto:
         default: return CURL_HTTP_VERSION_2TLS;
+    }
+}
+
+long map_auth_mask(AuthScheme scheme) {
+    switch (scheme) {
+        case AuthScheme::Basic: return CURLAUTH_BASIC;
+        case AuthScheme::Digest: return CURLAUTH_DIGEST;
+        case AuthScheme::Ntlm: return CURLAUTH_NTLM;
+        case AuthScheme::Negotiate: return CURLAUTH_NEGOTIATE;
+        case AuthScheme::Bearer: return CURLAUTH_BEARER;
+        case AuthScheme::Any: return CURLAUTH_ANY;
+        case AuthScheme::None:
+        default: return 0;
+    }
+}
+
+long map_proxy_type(ProxyType t) {
+    switch (t) {
+        case ProxyType::Http: return CURLPROXY_HTTP;
+        case ProxyType::Http1_0: return CURLPROXY_HTTP_1_0;
+        case ProxyType::Https: return CURLPROXY_HTTPS;
+        case ProxyType::Socks4: return CURLPROXY_SOCKS4;
+        case ProxyType::Socks4a: return CURLPROXY_SOCKS4A;
+        case ProxyType::Socks5: return CURLPROXY_SOCKS5;
+        case ProxyType::Socks5Hostname: return CURLPROXY_SOCKS5_HOSTNAME;
+        case ProxyType::Auto:
+        default: return CURLPROXY_HTTP;
     }
 }
 
@@ -238,14 +297,58 @@ Error configure_easy_handle(CURL* easy, CURLSH* share, TransferContext* ctx, con
     curl_easy_setopt(easy, CURLOPT_ERRORBUFFER, ctx->errbuf.data());
     curl_easy_setopt(easy, CURLOPT_PRIVATE, ctx);
 
-    // Handle -G (--get) appending query payload onto URL
+    // Handle -G (--get) and --url-query appending query payloads onto URL
     ctx->effective_url_built = req.url;
+    if (!req.url_queries.empty()) {
+        for (const auto& q : req.url_queries) {
+            std::string encoded_q;
+            const auto eq = q.find('=');
+            if (eq != std::string::npos) {
+                std::string k = q.substr(0, eq);
+                std::string v = q.substr(eq + 1);
+                char* ek = curl_easy_escape(easy, k.c_str(), static_cast<int>(k.size()));
+                char* ev = curl_easy_escape(easy, v.c_str(), static_cast<int>(v.size()));
+                encoded_q = (ek ? std::string(ek) : k) + "=" + (ev ? std::string(ev) : v);
+                if (ek) curl_free(ek);
+                if (ev) curl_free(ev);
+            } else {
+                char* ev = curl_easy_escape(easy, q.c_str(), static_cast<int>(q.size()));
+                encoded_q = ev ? std::string(ev) : q;
+                if (ev) curl_free(ev);
+            }
+            ctx->effective_url_built += (ctx->effective_url_built.find('?') == std::string::npos) ? '?' : '&';
+            ctx->effective_url_built += encoded_q;
+        }
+    }
     if (req.get_with_data && !req.body.empty()) {
         std::string query(reinterpret_cast<const char*>(req.body.data()), req.body.size());
         ctx->effective_url_built += (ctx->effective_url_built.find('?') == std::string::npos) ? '?' : '&';
         ctx->effective_url_built += query;
     }
     curl_easy_setopt(easy, CURLOPT_URL, ctx->effective_url_built.c_str());
+
+    if (!req.request_target.empty()) {
+#if LIBCURL_VERSION_NUM >= 0x073700
+        curl_easy_setopt(easy, CURLOPT_REQUEST_TARGET, req.request_target.c_str());
+#endif
+    }
+    if (req.path_as_is) {
+#if LIBCURL_VERSION_NUM >= 0x072a00
+        curl_easy_setopt(easy, CURLOPT_PATH_AS_IS, 1L);
+#endif
+    }
+    if (req.raw_http) {
+        curl_easy_setopt(easy, CURLOPT_HTTP_TRANSFER_DECODING, 0L);
+        curl_easy_setopt(easy, CURLOPT_HTTP_CONTENT_DECODING, 0L);
+    }
+    if (req.ignore_content_length) {
+        curl_easy_setopt(easy, CURLOPT_IGNORE_CONTENT_LENGTH, 1L);
+    }
+    if (req.http09_allowed) {
+#if LIBCURL_VERSION_NUM >= 0x074000
+        curl_easy_setopt(easy, CURLOPT_HTTP09_ALLOWED, 1L);
+#endif
+    }
 
     // Method selection
     if (req.head_only || to_lower_ascii(req.method) == "head") {
@@ -256,7 +359,7 @@ Error configure_easy_handle(CURL* easy, CURLSH* share, TransferContext* ctx, con
         curl_easy_setopt(easy, CURLOPT_CUSTOMREQUEST, req.method.c_str());
     }
 
-    // Headers
+    // Headers (+ optional --etag-compare)
     for (const auto& h : req.headers) {
         std::string formatted = h.name;
         if (h.value.empty()) {
@@ -265,6 +368,18 @@ Error configure_easy_handle(CURL* easy, CURLSH* share, TransferContext* ctx, con
             formatted += ": " + h.value;
         }
         ctx->header_list = curl_slist_append(ctx->header_list, formatted.c_str());
+    }
+    if (!req.etag_compare_path.empty()) {
+        std::ifstream efs(req.etag_compare_path);
+        if (efs) {
+            std::string etag_val;
+            std::getline(efs, etag_val);
+            etag_val = trim_ascii(etag_val);
+            if (!etag_val.empty() && !security::SecurityValidator::has_crlf_or_null(etag_val)) {
+                std::string hdr = "If-None-Match: " + etag_val;
+                ctx->header_list = curl_slist_append(ctx->header_list, hdr.c_str());
+            }
+        }
     }
     if (ctx->header_list) {
         curl_easy_setopt(easy, CURLOPT_HTTPHEADER, ctx->header_list);
@@ -286,7 +401,7 @@ Error configure_easy_handle(CURL* easy, CURLSH* share, TransferContext* ctx, con
         for (const auto& part : req.form_parts) {
             curl_mimepart* mp = curl_mime_addpart(ctx->mime);
             curl_mime_name(mp, part.name.c_str());
-            if (part.is_file) {
+            if (part.allow_file_syntax && part.is_file) {
                 curl_mime_filedata(mp, part.file_path.c_str());
                 if (!part.filename.empty()) {
                     curl_mime_filename(mp, part.filename.c_str());
@@ -308,6 +423,7 @@ Error configure_easy_handle(CURL* easy, CURLSH* share, TransferContext* ctx, con
         const auto file_sz = static_cast<curl_off_t>(std::ftell(ctx->upload_fp));
         std::fseek(ctx->upload_fp, 0, SEEK_SET);
         curl_easy_setopt(easy, CURLOPT_UPLOAD, 1L);
+        if (req.append_upload) curl_easy_setopt(easy, CURLOPT_APPEND, 1L);
         curl_easy_setopt(easy, CURLOPT_READFUNCTION, read_file_cb);
         curl_easy_setopt(easy, CURLOPT_READDATA, ctx);
         if (file_sz >= 0) {
@@ -322,12 +438,22 @@ Error configure_easy_handle(CURL* easy, CURLSH* share, TransferContext* ctx, con
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, req.follow_redirects ? 1L : 0L);
     curl_easy_setopt(easy, CURLOPT_MAXREDIRS, static_cast<long>(req.max_redirects));
     curl_easy_setopt(easy, CURLOPT_UNRESTRICTED_AUTH, req.location_trusted ? 1L : 0L);
+    if (req.post_redir_mask != 0) {
+        curl_easy_setopt(easy, CURLOPT_POSTREDIR, static_cast<long>(req.post_redir_mask));
+    }
 
     // TLS
     curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, req.tls.verify_peer ? 1L : 0L);
     curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, req.tls.verify_host ? 2L : 0L);
     long ssl_ver = CURL_SSLVERSION_TLSv1_2;
-    if (req.tls.min_version == TlsVersion::Tls1_3) ssl_ver = CURL_SSLVERSION_TLSv1_3;
+    switch (req.tls.min_version) {
+        case TlsVersion::Tls1_0: ssl_ver = CURL_SSLVERSION_TLSv1_0; break;
+        case TlsVersion::Tls1_1: ssl_ver = CURL_SSLVERSION_TLSv1_1; break;
+        case TlsVersion::Tls1_3: ssl_ver = CURL_SSLVERSION_TLSv1_3; break;
+        case TlsVersion::Tls1_2:
+        case TlsVersion::Default:
+        default: ssl_ver = CURL_SSLVERSION_TLSv1_2; break;
+    }
     if (req.tls.max_version.has_value()) {
         if (*req.tls.max_version == TlsVersion::Tls1_2) ssl_ver |= CURL_SSLVERSION_MAX_TLSv1_2;
         else if (*req.tls.max_version == TlsVersion::Tls1_3) ssl_ver |= CURL_SSLVERSION_MAX_TLSv1_3;
@@ -337,51 +463,88 @@ Error configure_easy_handle(CURL* easy, CURLSH* share, TransferContext* ctx, con
 
     if (!req.tls.ca_bundle_path.empty()) {
         curl_easy_setopt(easy, CURLOPT_CAINFO, req.tls.ca_bundle_path.c_str());
+    } else if (req.tls.ca_native) {
+#ifdef CURLSSLOPT_NATIVE_CA
+        curl_easy_setopt(easy, CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
+#endif
     } else {
 #if defined(_WIN32) && defined(CURLSSLOPT_NATIVE_CA)
         curl_easy_setopt(easy, CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
 #endif
     }
-    if (!req.tls.ca_path.empty()) {
-        curl_easy_setopt(easy, CURLOPT_CAPATH, req.tls.ca_path.c_str());
-    }
-    if (!req.tls.client_cert_path.empty()) {
-        curl_easy_setopt(easy, CURLOPT_SSLCERT, req.tls.client_cert_path.c_str());
-    }
-    if (!req.tls.client_key_path.empty()) {
-        curl_easy_setopt(easy, CURLOPT_SSLKEY, req.tls.client_key_path.c_str());
-    }
-    if (!req.tls.client_key_password.empty()) {
-        curl_easy_setopt(easy, CURLOPT_KEYPASSWD, req.tls.client_key_password.c_str());
-    }
+    if (!req.tls.ca_path.empty()) curl_easy_setopt(easy, CURLOPT_CAPATH, req.tls.ca_path.c_str());
+    if (!req.tls.client_cert_path.empty()) curl_easy_setopt(easy, CURLOPT_SSLCERT, req.tls.client_cert_path.c_str());
+    if (!req.tls.cert_type.empty()) curl_easy_setopt(easy, CURLOPT_SSLCERTTYPE, req.tls.cert_type.c_str());
+    if (!req.tls.client_key_path.empty()) curl_easy_setopt(easy, CURLOPT_SSLKEY, req.tls.client_key_path.c_str());
+    if (!req.tls.key_type.empty()) curl_easy_setopt(easy, CURLOPT_SSLKEYTYPE, req.tls.key_type.c_str());
+    if (!req.tls.client_key_password.empty()) curl_easy_setopt(easy, CURLOPT_KEYPASSWD, req.tls.client_key_password.c_str());
+    if (!req.tls.pinned_pubkey.empty()) curl_easy_setopt(easy, CURLOPT_PINNEDPUBLICKEY, req.tls.pinned_pubkey.c_str());
+    if (!req.tls.crl_file.empty()) curl_easy_setopt(easy, CURLOPT_CRLFILE, req.tls.crl_file.c_str());
+    if (!req.tls.ciphers.empty()) curl_easy_setopt(easy, CURLOPT_SSL_CIPHER_LIST, req.tls.ciphers.c_str());
+#if LIBCURL_VERSION_NUM >= 0x073d00
+    if (!req.tls.tls13_ciphers.empty()) curl_easy_setopt(easy, CURLOPT_TLS13_CIPHERS, req.tls.tls13_ciphers.c_str());
+#endif
+#if LIBCURL_VERSION_NUM >= 0x074900
+    if (!req.tls.curves.empty()) curl_easy_setopt(easy, CURLOPT_SSL_EC_CURVES, req.tls.curves.c_str());
+#endif
+#if LIBCURL_VERSION_NUM >= 0x072900
+    if (req.tls.verify_status) curl_easy_setopt(easy, CURLOPT_SSL_VERIFYSTATUS, 1L);
+#endif
+#if LIBCURL_VERSION_NUM >= 0x072400
+    if (req.tls.no_alpn) curl_easy_setopt(easy, CURLOPT_SSL_ENABLE_ALPN, 0L);
+#endif
+#if LIBCURL_VERSION_NUM >= 0x072a00 && LIBCURL_VERSION_NUM < 0x080f00
+    if (req.tls.false_start) curl_easy_setopt(easy, CURLOPT_SSL_FALSESTART, 1L);
+#endif
+#if LIBCURL_VERSION_NUM >= 0x074a00
+    if (!req.tls.hsts_file.empty()) curl_easy_setopt(easy, CURLOPT_HSTS, req.tls.hsts_file.c_str());
+#endif
+#if LIBCURL_VERSION_NUM >= 0x074000
+    if (!req.tls.alt_svc_file.empty()) curl_easy_setopt(easy, CURLOPT_ALTSVC, req.tls.alt_svc_file.c_str());
+#endif
 
-    // Auth
+    // Auth & netrc & AWS SigV4
     if (!req.auth.username.empty() || !req.auth.password.empty()) {
         curl_easy_setopt(easy, CURLOPT_USERNAME, req.auth.username.c_str());
         curl_easy_setopt(easy, CURLOPT_PASSWORD, req.auth.password.c_str());
     }
-    switch (req.auth.scheme) {
-        case AuthScheme::Basic: curl_easy_setopt(easy, CURLOPT_HTTPAUTH, CURLAUTH_BASIC); break;
-        case AuthScheme::Digest: curl_easy_setopt(easy, CURLOPT_HTTPAUTH, CURLAUTH_DIGEST); break;
-        case AuthScheme::Ntlm: curl_easy_setopt(easy, CURLOPT_HTTPAUTH, CURLAUTH_NTLM); break;
-        case AuthScheme::Negotiate: curl_easy_setopt(easy, CURLOPT_HTTPAUTH, CURLAUTH_NEGOTIATE); break;
-        case AuthScheme::Bearer:
-            curl_easy_setopt(easy, CURLOPT_HTTPAUTH, CURLAUTH_BEARER);
-            if (!req.auth.bearer_token.empty()) {
-                curl_easy_setopt(easy, CURLOPT_XOAUTH2_BEARER, req.auth.bearer_token.c_str());
-            }
-            break;
-        case AuthScheme::Any: curl_easy_setopt(easy, CURLOPT_HTTPAUTH, CURLAUTH_ANY); break;
-        case AuthScheme::None: break;
+    if (const long amask = map_auth_mask(req.auth.scheme); amask != 0) {
+        curl_easy_setopt(easy, CURLOPT_HTTPAUTH, amask);
+        if (req.auth.scheme == AuthScheme::Bearer && !req.auth.bearer_token.empty()) {
+            curl_easy_setopt(easy, CURLOPT_XOAUTH2_BEARER, req.auth.bearer_token.c_str());
+        }
+    }
+#if LIBCURL_VERSION_NUM >= 0x074b00
+    if (!req.auth.aws_sigv4.empty()) {
+        curl_easy_setopt(easy, CURLOPT_AWS_SIGV4, req.auth.aws_sigv4.c_str());
+    }
+#endif
+    if (req.auth.netrc_mode == 1) curl_easy_setopt(easy, CURLOPT_NETRC, CURL_NETRC_OPTIONAL);
+    else if (req.auth.netrc_mode == 2) curl_easy_setopt(easy, CURLOPT_NETRC, CURL_NETRC_REQUIRED);
+    if (!req.auth.netrc_file.empty()) {
+        curl_easy_setopt(easy, CURLOPT_NETRC_FILE, req.auth.netrc_file.c_str());
+        if (req.auth.netrc_mode == 0) curl_easy_setopt(easy, CURLOPT_NETRC, CURL_NETRC_OPTIONAL);
+    }
+    if (!req.auth.service_name.empty()) {
+        curl_easy_setopt(easy, CURLOPT_SERVICE_NAME, req.auth.service_name.c_str());
     }
 
     // Proxy
     if (!req.proxy.url.empty()) {
         curl_easy_setopt(easy, CURLOPT_PROXY, req.proxy.url.c_str());
     }
+    if (req.proxy.type != ProxyType::Auto) {
+        curl_easy_setopt(easy, CURLOPT_PROXYTYPE, map_proxy_type(req.proxy.type));
+    }
+#if LIBCURL_VERSION_NUM >= 0x073400
+    if (!req.proxy.preproxy.empty()) curl_easy_setopt(easy, CURLOPT_PRE_PROXY, req.proxy.preproxy.c_str());
+#endif
     if (!req.proxy.username.empty() || !req.proxy.password.empty()) {
         curl_easy_setopt(easy, CURLOPT_PROXYUSERNAME, req.proxy.username.c_str());
         curl_easy_setopt(easy, CURLOPT_PROXYPASSWORD, req.proxy.password.c_str());
+    }
+    if (const long pmask = map_auth_mask(req.proxy.auth_scheme); pmask != 0) {
+        curl_easy_setopt(easy, CURLOPT_PROXYAUTH, pmask);
     }
     if (!req.proxy.no_proxy.empty()) {
         curl_easy_setopt(easy, CURLOPT_NOPROXY, req.proxy.no_proxy.c_str());
@@ -389,6 +552,24 @@ Error configure_easy_handle(CURL* easy, CURLSH* share, TransferContext* ctx, con
     if (req.proxy.http_tunnel) {
         curl_easy_setopt(easy, CURLOPT_HTTPPROXYTUNNEL, 1L);
     }
+#if LIBCURL_VERSION_NUM >= 0x073600
+    if (req.proxy.suppress_connect_headers) curl_easy_setopt(easy, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
+#endif
+#if LIBCURL_VERSION_NUM >= 0x072500
+    for (const auto& ph : req.proxy.headers) {
+        std::string f = ph.name + (ph.value.empty() ? ":" : (": " + ph.value));
+        ctx->proxy_header_list = curl_slist_append(ctx->proxy_header_list, f.c_str());
+    }
+    if (ctx->proxy_header_list) curl_easy_setopt(easy, CURLOPT_PROXYHEADER, ctx->proxy_header_list);
+#endif
+#if LIBCURL_VERSION_NUM >= 0x073400
+    if (!req.proxy.ca_bundle_path.empty()) curl_easy_setopt(easy, CURLOPT_PROXY_CAINFO, req.proxy.ca_bundle_path.c_str());
+    if (!req.proxy.ca_path.empty()) curl_easy_setopt(easy, CURLOPT_PROXY_CAPATH, req.proxy.ca_path.c_str());
+    if (req.proxy.insecure) {
+        curl_easy_setopt(easy, CURLOPT_PROXY_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(easy, CURLOPT_PROXY_SSL_VERIFYHOST, 0L);
+    }
+#endif
 
     // Cookies
     if (!req.cookies.inline_or_file.empty()) {
@@ -406,8 +587,8 @@ Error configure_easy_handle(CURL* easy, CURLSH* share, TransferContext* ctx, con
         curl_easy_setopt(easy, CURLOPT_COOKIESESSION, 1L);
     }
 
-    // HTTP version & DNS & Compression & Range & Timeouts
-    curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, map_http_version_opt(req.http_version));
+    // HTTP version, protocols & networking/DNS
+    curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, map_http_version_opt(req));
     curl_easy_setopt(easy, CURLOPT_PIPEWAIT, 1L);
 
     if (req.ip_resolve == IpResolveMode::IPv4) curl_easy_setopt(easy, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
@@ -422,6 +603,37 @@ Error configure_easy_handle(CURL* easy, CURLSH* share, TransferContext* ctx, con
         ctx->connect_to_list = curl_slist_append(ctx->connect_to_list, entry.c_str());
     }
     if (ctx->connect_to_list) curl_easy_setopt(easy, CURLOPT_CONNECT_TO, ctx->connect_to_list);
+
+#if LIBCURL_VERSION_NUM >= 0x071800
+    if (!req.dns_servers.empty()) curl_easy_setopt(easy, CURLOPT_DNS_SERVERS, req.dns_servers.c_str());
+#endif
+#if LIBCURL_VERSION_NUM >= 0x073e00
+    if (!req.doh_url.empty()) {
+        curl_easy_setopt(easy, CURLOPT_DOH_URL, req.doh_url.c_str());
+        if (req.doh_insecure) {
+            curl_easy_setopt(easy, CURLOPT_DOH_SSL_VERIFYPEER, 0L);
+            curl_easy_setopt(easy, CURLOPT_DOH_SSL_VERIFYHOST, 0L);
+        }
+    }
+#endif
+    if (!req.interface_name.empty()) curl_easy_setopt(easy, CURLOPT_INTERFACE, req.interface_name.c_str());
+    if (req.local_port > 0) curl_easy_setopt(easy, CURLOPT_LOCALPORT, req.local_port);
+    if (req.local_port_range > 0) curl_easy_setopt(easy, CURLOPT_LOCALPORTRANGE, req.local_port_range);
+#if LIBCURL_VERSION_NUM >= 0x072800
+    if (!req.unix_socket_path.empty()) curl_easy_setopt(easy, CURLOPT_UNIX_SOCKET_PATH, req.unix_socket_path.c_str());
+#endif
+#if LIBCURL_VERSION_NUM >= 0x073500
+    if (!req.abstract_unix_socket_path.empty()) {
+        curl_easy_setopt(easy, CURLOPT_ABSTRACT_UNIX_SOCKET, req.abstract_unix_socket_path.c_str());
+    }
+#endif
+#if LIBCURL_VERSION_NUM >= 0x075500
+    if (!req.allowed_protocols.empty()) curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, req.allowed_protocols.c_str());
+    if (!req.allowed_redir_protocols.empty()) {
+        curl_easy_setopt(easy, CURLOPT_REDIR_PROTOCOLS_STR, req.allowed_redir_protocols.c_str());
+    }
+#endif
+    if (!req.proto_default.empty()) curl_easy_setopt(easy, CURLOPT_DEFAULT_PROTOCOL, req.proto_default.c_str());
 
     if (req.compressed.value_or(false)) {
         curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, "");
@@ -439,12 +651,84 @@ Error configure_easy_handle(CURL* easy, CURLSH* share, TransferContext* ctx, con
     if (req.max_time_ms > 0) {
         curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, static_cast<long>(req.max_time_ms));
     }
+    if (req.expect100_timeout_ms > 0) {
+        curl_easy_setopt(easy, CURLOPT_EXPECT_100_TIMEOUT_MS, static_cast<long>(req.expect100_timeout_ms));
+    }
     if (req.max_recv_speed_bps > 0) {
         curl_easy_setopt(easy, CURLOPT_MAX_RECV_SPEED_LARGE, static_cast<curl_off_t>(req.max_recv_speed_bps));
     }
     if (req.max_send_speed_bps > 0) {
         curl_easy_setopt(easy, CURLOPT_MAX_SEND_SPEED_LARGE, static_cast<curl_off_t>(req.max_send_speed_bps));
     }
+    if (req.low_speed_limit_bps > 0) {
+        curl_easy_setopt(easy, CURLOPT_LOW_SPEED_LIMIT, static_cast<long>(req.low_speed_limit_bps));
+        curl_easy_setopt(easy, CURLOPT_LOW_SPEED_TIME,
+                         static_cast<long>(req.low_speed_time_sec > 0 ? req.low_speed_time_sec : 30));
+    }
+    if (req.max_filesize_bytes > 0) {
+        curl_easy_setopt(easy, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(req.max_filesize_bytes));
+    }
+#if LIBCURL_VERSION_NUM >= 0x073b00
+    if (req.happy_eyeballs_timeout_ms >= 0) {
+        curl_easy_setopt(easy, CURLOPT_HAPPY_EYEBALLS_TIMEOUT_MS, static_cast<long>(req.happy_eyeballs_timeout_ms));
+    }
+#endif
+    if (!req.tcp_nodelay) curl_easy_setopt(easy, CURLOPT_TCP_NODELAY, 0L);
+#if LIBCURL_VERSION_NUM >= 0x073100
+    if (req.tcp_fastopen) curl_easy_setopt(easy, CURLOPT_TCP_FASTOPEN, 1L);
+#endif
+    if (!req.no_keepalive && (req.keepalive_time_sec > 0 || req.keepalive_cnt > 0)) {
+        curl_easy_setopt(easy, CURLOPT_TCP_KEEPALIVE, 1L);
+        if (req.keepalive_time_sec > 0) {
+            curl_easy_setopt(easy, CURLOPT_TCP_KEEPIDLE, static_cast<long>(req.keepalive_time_sec));
+        }
+#if LIBCURL_VERSION_NUM >= 0x080900
+        if (req.keepalive_cnt > 0) {
+            curl_easy_setopt(easy, CURLOPT_TCP_KEEPCNT, static_cast<long>(req.keepalive_cnt));
+        }
+#endif
+    }
+
+    // Time condition (-z) & remote filetime (-R)
+    if (req.time_condition == 1) {
+        curl_easy_setopt(easy, CURLOPT_TIMECONDITION, CURL_TIMECOND_IFMODSINCE);
+        curl_easy_setopt(easy, CURLOPT_TIMEVALUE_LARGE, static_cast<curl_off_t>(req.time_value_epoch));
+    } else if (req.time_condition == 2) {
+        curl_easy_setopt(easy, CURLOPT_TIMECONDITION, CURL_TIMECOND_IFUNMODSINCE);
+        curl_easy_setopt(easy, CURLOPT_TIMEVALUE_LARGE, static_cast<curl_off_t>(req.time_value_epoch));
+    }
+    if (req.remote_time) curl_easy_setopt(easy, CURLOPT_FILETIME, 1L);
+
+    // FTP / Mail / SSH controls
+    if (req.ftp_pasv.has_value() && !*req.ftp_pasv) {
+        curl_easy_setopt(easy, CURLOPT_FTPPORT, req.ftp_port.empty() ? "-" : req.ftp_port.c_str());
+    } else if (!req.ftp_port.empty()) {
+        curl_easy_setopt(easy, CURLOPT_FTPPORT, req.ftp_port.c_str());
+    }
+    if (req.ftp_create_dirs) curl_easy_setopt(easy, CURLOPT_FTP_CREATE_MISSING_DIRS, CURLFTP_CREATE_DIR_RETRY);
+    if (req.ssl_reqd) curl_easy_setopt(easy, CURLOPT_USE_SSL, CURLUSESSL_ALL);
+    else if (req.ftp_ssl_control) curl_easy_setopt(easy, CURLOPT_USE_SSL, CURLUSESSL_CONTROL);
+    if (req.list_only) curl_easy_setopt(easy, CURLOPT_DIRLISTONLY, 1L);
+    if (req.use_ascii) curl_easy_setopt(easy, CURLOPT_TRANSFERTEXT, 1L);
+    for (const auto& q : req.quote_commands) {
+        ctx->quote_list = curl_slist_append(ctx->quote_list, q.c_str());
+    }
+    if (ctx->quote_list) curl_easy_setopt(easy, CURLOPT_QUOTE, ctx->quote_list);
+
+    if (!req.mail_from.empty()) curl_easy_setopt(easy, CURLOPT_MAIL_FROM, req.mail_from.c_str());
+    for (const auto& r : req.mail_rcpt) {
+        ctx->mail_rcpt_list = curl_slist_append(ctx->mail_rcpt_list, r.c_str());
+    }
+    if (ctx->mail_rcpt_list) curl_easy_setopt(easy, CURLOPT_MAIL_RCPT, ctx->mail_rcpt_list);
+    if (!req.mail_auth.empty()) curl_easy_setopt(easy, CURLOPT_MAIL_AUTH, req.mail_auth.c_str());
+#if LIBCURL_VERSION_NUM >= 0x080200
+    if (req.mail_rcpt_allowfails) curl_easy_setopt(easy, CURLOPT_MAIL_RCPT_ALLOWFAILS, 1L);
+#endif
+    if (!req.ssh_knownhosts.empty()) curl_easy_setopt(easy, CURLOPT_SSH_KNOWNHOSTS, req.ssh_knownhosts.c_str());
+    if (!req.ssh_hostpubsha256.empty()) {
+        curl_easy_setopt(easy, CURLOPT_SSH_HOST_PUBLIC_KEY_SHA256, req.ssh_hostpubsha256.c_str());
+    }
+    if (!req.ssh_pubkey.empty()) curl_easy_setopt(easy, CURLOPT_SSH_PUBLIC_KEYFILE, req.ssh_pubkey.c_str());
 
     // Callbacks
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, write_body_cb);
@@ -477,6 +761,10 @@ void finalize_easy_info(CURL* easy, CURLcode code, TransferContext* ctx, const R
     curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &http_code);
     ctx->res.http_status = http_code;
 
+    long connect_code = 0;
+    curl_easy_getinfo(easy, CURLINFO_HTTP_CONNECTCODE, &connect_code);
+    ctx->res.connect_code = connect_code;
+
     long http_ver = 0;
     curl_easy_getinfo(easy, CURLINFO_HTTP_VERSION, &http_ver);
     ctx->res.http_version_used = format_http_version_used(http_ver);
@@ -486,6 +774,21 @@ void finalize_easy_info(CURL* easy, CURLcode code, TransferContext* ctx, const R
     ctx->res.effective_url = eff_url ? security::SecurityValidator::redact_url(eff_url)
                                      : security::SecurityValidator::redact_url(req.url);
 
+    char* redir_url = nullptr;
+    curl_easy_getinfo(easy, CURLINFO_REDIRECT_URL, &redir_url);
+    if (redir_url) ctx->res.redirect_url = security::SecurityValidator::redact_url(redir_url);
+
+#if LIBCURL_VERSION_NUM >= 0x074800
+    char* eff_method = nullptr;
+    curl_easy_getinfo(easy, CURLINFO_EFFECTIVE_METHOD, &eff_method);
+    if (eff_method) ctx->res.effective_method = eff_method;
+#endif
+#if LIBCURL_VERSION_NUM >= 0x073400
+    char* scheme_ptr = nullptr;
+    curl_easy_getinfo(easy, CURLINFO_SCHEME, &scheme_ptr);
+    if (scheme_ptr) ctx->res.scheme_used = to_lower_ascii(scheme_ptr);
+#endif
+
     char* primary_ip = nullptr;
     curl_easy_getinfo(easy, CURLINFO_PRIMARY_IP, &primary_ip);
     if (primary_ip) ctx->res.remote_ip = primary_ip;
@@ -494,15 +797,32 @@ void finalize_easy_info(CURL* easy, CURLcode code, TransferContext* ctx, const R
     curl_easy_getinfo(easy, CURLINFO_PRIMARY_PORT, &primary_port);
     ctx->res.remote_port = primary_port;
 
+    char* local_ip = nullptr;
+    curl_easy_getinfo(easy, CURLINFO_LOCAL_IP, &local_ip);
+    if (local_ip) ctx->res.local_ip = local_ip;
+
+    long local_port = 0;
+    curl_easy_getinfo(easy, CURLINFO_LOCAL_PORT, &local_port);
+    ctx->res.local_port = local_port;
+
+    long num_connects = 0;
+    curl_easy_getinfo(easy, CURLINFO_NUM_CONNECTS, &num_connects);
+    ctx->res.num_connects = num_connects;
+
+    long ssl_v = 0;
+    curl_easy_getinfo(easy, CURLINFO_SSL_VERIFYRESULT, &ssl_v);
+    ctx->res.ssl_verify_result = ssl_v;
+
     long redirs = 0;
     curl_easy_getinfo(easy, CURLINFO_REDIRECT_COUNT, &redirs);
     ctx->res.redirect_count = redirs;
 
-    curl_off_t t_dns = 0, t_conn = 0, t_tls = 0, t_pre = 0, t_ttfb = 0, t_total = 0;
+    curl_off_t t_dns = 0, t_conn = 0, t_tls = 0, t_pre = 0, t_redir = 0, t_ttfb = 0, t_total = 0;
     curl_easy_getinfo(easy, CURLINFO_NAMELOOKUP_TIME_T, &t_dns);
     curl_easy_getinfo(easy, CURLINFO_CONNECT_TIME_T, &t_conn);
     curl_easy_getinfo(easy, CURLINFO_APPCONNECT_TIME_T, &t_tls);
     curl_easy_getinfo(easy, CURLINFO_PRETRANSFER_TIME_T, &t_pre);
+    curl_easy_getinfo(easy, CURLINFO_REDIRECT_TIME_T, &t_redir);
     curl_easy_getinfo(easy, CURLINFO_STARTTRANSFER_TIME_T, &t_ttfb);
     curl_easy_getinfo(easy, CURLINFO_TOTAL_TIME_T, &t_total);
 
@@ -510,6 +830,7 @@ void finalize_easy_info(CURL* easy, CURLcode code, TransferContext* ctx, const R
     ctx->res.timing.connect_us = static_cast<int64_t>(t_conn);
     ctx->res.timing.tls_us = static_cast<int64_t>(t_tls);
     ctx->res.timing.pretransfer_us = static_cast<int64_t>(t_pre);
+    ctx->res.timing.redirect_us = static_cast<int64_t>(t_redir);
     ctx->res.timing.ttfb_us = static_cast<int64_t>(t_ttfb);
     ctx->res.timing.total_us = static_cast<int64_t>(t_total);
 
@@ -519,10 +840,26 @@ void finalize_easy_info(CURL* easy, CURLcode code, TransferContext* ctx, const R
     ctx->res.bytes_downloaded = dl > 0 ? static_cast<uint64_t>(dl) : ctx->res.body.size();
     ctx->res.bytes_uploaded = ul > 0 ? static_cast<uint64_t>(ul) : 0;
 
+    long hdr_sz = 0, req_sz = 0;
+    curl_easy_getinfo(easy, CURLINFO_HEADER_SIZE, &hdr_sz);
+    curl_easy_getinfo(easy, CURLINFO_REQUEST_SIZE, &req_sz);
+    ctx->res.size_header = hdr_sz > 0 ? static_cast<uint64_t>(hdr_sz) : 0;
+    ctx->res.size_request = req_sz > 0 ? static_cast<uint64_t>(req_sz) : 0;
+
+#if LIBCURL_VERSION_NUM >= 0x073b00
+    curl_off_t ft = -1;
+    if (curl_easy_getinfo(easy, CURLINFO_FILETIME_T, &ft) == CURLE_OK) {
+        ctx->res.filetime_epoch = static_cast<int64_t>(ft);
+    }
+#endif
+
     capture_tls_metadata(easy, ctx->res);
 
-    if (!req.cookies.cookie_jar_path.empty()) {
-        // Flush cookie jar cleanly by triggering handle cleanup/write after loop, permissions hardened by caller
+    if (code == CURLE_OK && !req.etag_save_path.empty()) {
+        if (auto etag = ctx->res.find_header("ETag")) {
+            std::ofstream ofs(req.etag_save_path, std::ios::trunc);
+            if (ofs) ofs << *etag << "\n";
+        }
     }
 }
 

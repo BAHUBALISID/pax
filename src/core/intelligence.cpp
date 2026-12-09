@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 
 namespace pax::intelligence {
 
@@ -161,12 +162,14 @@ ExecutionPlan IntelligenceEngine::plan(const Request& user_req, const RuntimeCap
     if (is_http_or_https(origin.scheme)) {
         const auto rec_ver = adaptive_.recommend_http_version(plan.origin_key, user_req, caps);
         plan.effective_request.http_version = rec_ver;
-        const bool is_explicit = (user_req.http_version != HttpVersionPreference::Auto);
-        const char* ver_label = (rec_ver == HttpVersionPreference::Http2Tls || rec_ver == HttpVersionPreference::Http2)
-                                    ? "HTTP/2 (ALPN over TLS)"
-                                    : (rec_ver == HttpVersionPreference::Http3 || rec_ver == HttpVersionPreference::Http3Only)
-                                          ? "HTTP/3 (QUIC)"
-                                          : "HTTP/1.1";
+        const bool is_explicit = (user_req.http_version != HttpVersionPreference::Auto) || user_req.http2_prior_knowledge;
+        const char* ver_label = user_req.http2_prior_knowledge
+                                    ? "HTTP/2 Prior Knowledge"
+                                    : (rec_ver == HttpVersionPreference::Http2Tls || rec_ver == HttpVersionPreference::Http2)
+                                          ? "HTTP/2 (ALPN over TLS)"
+                                          : (rec_ver == HttpVersionPreference::Http3 || rec_ver == HttpVersionPreference::Http3Only)
+                                                ? "HTTP/3 (QUIC)"
+                                                : (rec_ver == HttpVersionPreference::Http1_0 ? "HTTP/1.0" : "HTTP/1.1");
         plan.decisions.push_back({"ProtocolNegotiator", "http_version", ver_label,
                                   is_explicit ? DecisionOrigin::UserExplicit : DecisionOrigin::Auto});
         plan.notes.push_back(std::string("ProtocolNegotiator: ") + ver_label);
@@ -179,7 +182,7 @@ ExecutionPlan IntelligenceEngine::plan(const Request& user_req, const RuntimeCap
         if (plan.effective_request.tls.min_version == TlsVersion::Default) {
             plan.effective_request.tls.min_version = TlsVersion::Tls1_2;
         }
-        plan.effective_request.tls.enable_session_reuse = true;
+        plan.effective_request.tls.enable_session_reuse = !plan.effective_request.tls.no_sessionid;
         plan.decisions.push_back({"TlsPolicy", "minimum_tls", "1.2+ (strict verify + session reuse)", DecisionOrigin::Auto});
         plan.notes.push_back("TlsPolicy: enforcing TLS >= 1.2, strict peer/host verification, and session reuse");
     } else {
@@ -187,6 +190,29 @@ ExecutionPlan IntelligenceEngine::plan(const Request& user_req, const RuntimeCap
         plan.effective_request.tls.verify_host = false;
         plan.decisions.push_back({"TlsPolicy", "verify_peer", "disabled (-k/-sk)", DecisionOrigin::UserExplicit});
         plan.notes.push_back("TlsPolicy: certificate verification disabled by explicit user flag");
+    }
+
+    // Resolve automatic `-C -` (`resume_from == -2`) against local target file size if present
+    if (plan.effective_request.resume_from == -2) {
+        std::string target_file = plan.effective_request.output_path;
+        if (target_file.empty() && plan.effective_request.remote_name) {
+            if (auto safe_name = security::SecurityValidator::derive_safe_remote_filename(plan.effective_request.url);
+                safe_name.ok()) {
+                target_file = *safe_name.value;
+            }
+        }
+        if (!target_file.empty() && !plan.effective_request.output_dir.empty()) {
+            target_file = (std::filesystem::path(plan.effective_request.output_dir) / target_file).string();
+        }
+        std::error_code ec;
+        if (!target_file.empty() && std::filesystem::exists(target_file, ec) && !ec) {
+            const auto sz = std::filesystem::file_size(target_file, ec);
+            plan.effective_request.resume_from = (!ec && sz > 0) ? static_cast<int64_t>(sz) : 0;
+        } else {
+            plan.effective_request.resume_from = 0;
+        }
+        plan.notes.push_back("ResumePolicy: resolved -C - byte offset to " +
+                             std::to_string(plan.effective_request.resume_from));
     }
 
     // 4 & 5. Session Manager & Connection Manager
@@ -206,7 +232,7 @@ ExecutionPlan IntelligenceEngine::plan(const Request& user_req, const RuntimeCap
     }
 
     // 7. Compression Negotiation Engine
-    if (is_http_or_https(origin.scheme)) {
+    if (is_http_or_https(origin.scheme) && !user_req.raw_http) {
         const bool user_specified_ae = has_header_ci(plan.effective_request.headers, "Accept-Encoding");
         const bool has_range = !plan.effective_request.range.empty() || plan.effective_request.resume_from >= 0;
         if (user_req.compressed.has_value()) {

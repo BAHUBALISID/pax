@@ -29,11 +29,14 @@ struct CliOptions {
 
     bool silent = false;
     bool show_error = false;
+    bool fail_early = false;
     bool show_graph = false;
     bool diagnose = false;
     bool metrics_json = false;
     bool security_audit = false;
     bool verbose_ndjson = false;
+    bool no_progress_meter = false;
+    std::string stderr_path;
 
     std::string write_out_format;
     std::string record_path;
@@ -57,6 +60,8 @@ public:
     );
 
     [[nodiscard]] static Result<std::vector<std::string>> parse_config_file(const std::string& path);
+    /// Expands curl-style `{a,b,c}` and `[1-5]` / `[a-z]` URL globs cleanly.
+    [[nodiscard]] static Result<std::vector<std::string>> expand_url_globs(std::string_view pattern);
     [[nodiscard]] static std::string help_text();
 };
 

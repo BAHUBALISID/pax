@@ -339,3 +339,96 @@ TEST(HttpTransportIntegrationTest, UploadFileRangeRequestAndBearerAuth) {
 
     std::filesystem::remove(tmp_file);
 }
+
+TEST(HttpTransportIntegrationTest, ProxyAuthEtagCachingUrlQueryAndFormString) {
+    std::string last_target;
+    std::string last_proxy_auth;
+    std::string last_if_none_match;
+
+    TestHttpServer proxy_or_origin([&](const HttpTestRequest& req) -> HttpTestResponse {
+        last_target = req.target;
+        last_proxy_auth = req.header("Proxy-Authorization");
+        last_if_none_match = req.header("If-None-Match");
+
+        if (req.target.find("http://proxied.example.test/resource") == 0) {
+            if (last_proxy_auth.empty()) {
+                return {407, "Proxy Authentication Required",
+                        {{"Proxy-Authenticate", "Basic realm=\"pax\""}}, "proxy-auth-needed", 0, false};
+            }
+            return {200, "OK", {{"X-Proxied-Target", req.target}}, "via-proxy-ok", 0, false};
+        }
+        if (req.target == "/cached") {
+            if (last_if_none_match == "\"v42\"") {
+                return {304, "Not Modified", {{"ETag", "\"v42\""}}, "", 0, false};
+            }
+            return {200, "OK", {{"ETag", "\"v42\""}}, "fresh-data", 0, false};
+        }
+        if (req.target.rfind("/search?", 0) == 0) {
+            return {200, "OK", {}, req.target, 0, false};
+        }
+        if (req.target == "/form-str") {
+            return {200, "OK", {}, req.body, 0, false};
+        }
+        return {404, "Not Found", {}, "", 0, false};
+    });
+
+    Engine engine;
+
+    // 1. HTTP Proxy with Proxy-Authorization (-x, -U)
+    {
+        Request req;
+        req.url = "http://proxied.example.test/resource";
+        req.proxy.url = proxy_or_origin.base_url();
+        req.proxy.username = "puser";
+        req.proxy.password = "ppass";
+        req.proxy.auth_scheme = AuthScheme::Basic;
+
+        Response res = engine.execute(req);
+        ASSERT_TRUE(res.ok()) << res.error_message;
+        EXPECT_EQ(res.http_status, 200);
+        EXPECT_EQ(res.body_as_string(), "via-proxy-ok");
+        EXPECT_FALSE(last_proxy_auth.empty());
+    }
+
+    // 2. ETag save + compare roundtrip resulting in 304 Not Modified
+    {
+        const auto etag_path = (std::filesystem::temp_directory_path() / "pax_test_etag.txt").string();
+        std::filesystem::remove(etag_path);
+
+        Request r1;
+        r1.url = proxy_or_origin.base_url() + "/cached";
+        r1.etag_save_path = etag_path;
+        Response res1 = engine.execute(r1);
+        ASSERT_TRUE(res1.ok());
+        EXPECT_EQ(res1.http_status, 200);
+        EXPECT_EQ(res1.body_as_string(), "fresh-data");
+
+        Request r2;
+        r2.url = proxy_or_origin.base_url() + "/cached";
+        r2.etag_compare_path = etag_path;
+        Response res2 = engine.execute(r2);
+        ASSERT_TRUE(res2.ok());
+        EXPECT_EQ(res2.http_status, 304);
+        EXPECT_EQ(last_if_none_match, "\"v42\"");
+
+        std::filesystem::remove(etag_path);
+    }
+
+    // 3. --url-query encoding and --form-string literal '@' handling
+    {
+        Request rq;
+        rq.url = proxy_or_origin.base_url() + "/search";
+        rq.url_queries = {"q=a b", "lang=c++"};
+        Response res = engine.execute(rq);
+        ASSERT_TRUE(res.ok());
+        EXPECT_NE(res.body_as_string().find("q=a%20b"), std::string::npos);
+        EXPECT_NE(res.body_as_string().find("lang=c%2B%2B"), std::string::npos);
+
+        Request rf;
+        rf.url = proxy_or_origin.base_url() + "/form-str";
+        rf.form_parts.push_back(FormPart{"literal", "@nonexistent_local_file", "", "", "", false, false});
+        Response rfs = engine.execute(rf);
+        ASSERT_TRUE(rfs.ok());
+        EXPECT_NE(rfs.body_as_string().find("@nonexistent_local_file"), std::string::npos);
+    }
+}

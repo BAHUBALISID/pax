@@ -3,6 +3,8 @@
 #include "pax/observability.hpp"
 #include "pax/security.hpp"
 
+#include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 
@@ -29,13 +31,64 @@ int map_exit_code(StatusCode s) noexcept {
     return 1;
 }
 
-Error write_response_output(const Request& req, const Response& res, std::ostream& out) {
+Result<std::string> resolve_output_destination(const Request& req, const Response& res) {
+    if (req.out_null) return Result<std::string>::success("");
     std::string dest_path = req.output_path;
+
+    if (dest_path.empty() && req.remote_header_name) {
+        if (auto cd = res.find_header("Content-Disposition")) {
+            auto safe_cd = security::SecurityValidator::extract_safe_content_disposition_filename(*cd);
+            if (!safe_cd.ok()) {
+                return Result<std::string>::failure(safe_cd.error.code, safe_cd.error.message);
+            }
+            dest_path = *safe_cd.value;
+        }
+    }
     if (dest_path.empty() && req.remote_name) {
         auto safe_name = security::SecurityValidator::derive_safe_remote_filename(
             res.effective_url.empty() ? req.url : res.effective_url);
-        if (!safe_name.ok()) return safe_name.error;
+        if (!safe_name.ok()) return safe_name;
         dest_path = *safe_name.value;
+    }
+    if (!dest_path.empty() && dest_path != "-" && !req.output_dir.empty()) {
+        std::filesystem::path p(dest_path);
+        if (p.is_relative()) {
+            dest_path = (std::filesystem::path(req.output_dir) / p).string();
+        }
+    }
+    return Result<std::string>::success(std::move(dest_path));
+}
+
+Error dump_headers_if_requested(const Request& req, const Response& res, std::ostream& out) {
+    if (req.dump_header_path.empty() || res.raw_headers_block.empty()) return {};
+    if (req.dump_header_path == "-") {
+        out.write(res.raw_headers_block.data(), static_cast<std::streamsize>(res.raw_headers_block.size()));
+        return {};
+    }
+    if (req.create_dirs) {
+        std::error_code ec;
+        const auto parent = std::filesystem::path(req.dump_header_path).parent_path();
+        if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+    }
+    std::ofstream hfs(req.dump_header_path, std::ios::binary | std::ios::trunc);
+    if (!hfs) {
+        return {StatusCode::IoError, "Unable to write dump-header file: " + req.dump_header_path, "DumpHeaders", 0};
+    }
+    hfs.write(res.raw_headers_block.data(), static_cast<std::streamsize>(res.raw_headers_block.size()));
+    return {};
+}
+
+Error write_response_output(const Request& req, const Response& res, std::ostream& out) {
+    if (req.out_null) {
+        return dump_headers_if_requested(req, res, out);
+    }
+
+    auto dest_res = resolve_output_destination(req, res);
+    if (!dest_res.ok()) return dest_res.error;
+    const std::string& dest_path = *dest_res.value;
+
+    if (auto derr = dump_headers_if_requested(req, res, out); !derr.ok()) {
+        return derr;
     }
 
     const bool write_stdout = dest_path.empty() || dest_path == "-";
@@ -46,10 +99,32 @@ Error write_response_output(const Request& req, const Response& res, std::ostrea
         if (!res.body.empty()) {
             out.write(reinterpret_cast<const char*>(res.body.data()), static_cast<std::streamsize>(res.body.size()));
         }
+        if (req.unbuffered) out.flush();
         return {};
     }
 
-    std::ofstream ofs(dest_path, std::ios::binary | std::ios::trunc);
+    std::error_code ec;
+    const bool already_exists = std::filesystem::exists(dest_path, ec);
+    if (req.skip_existing && already_exists) {
+        return {};
+    }
+    if (req.no_clobber && already_exists && req.resume_from == -1) {
+        return {StatusCode::IoError, "Refusing to overwrite existing file (--no-clobber): " + dest_path, "WriteOutput", 0};
+    }
+
+    if (req.create_dirs) {
+        const auto parent = std::filesystem::path(dest_path).parent_path();
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent, ec);
+            if (ec) {
+                return {StatusCode::IoError, "Unable to create parent directories: " + parent.string(), "WriteOutput", 0};
+            }
+        }
+    }
+
+    const bool append_resume = (req.resume_from == -2 || req.resume_from > 0) &&
+                               (res.http_status == 206 || already_exists);
+    std::ofstream ofs(dest_path, std::ios::binary | (append_resume ? std::ios::app : std::ios::trunc));
     if (!ofs) {
         return {StatusCode::IoError, "Unable to open output file: " + dest_path, "WriteOutput", 0};
     }
@@ -58,6 +133,13 @@ Error write_response_output(const Request& req, const Response& res, std::ostrea
     }
     if (!res.body.empty()) {
         ofs.write(reinterpret_cast<const char*>(res.body.data()), static_cast<std::streamsize>(res.body.size()));
+    }
+    ofs.close();
+
+    if (req.remote_time && res.filetime_epoch > 0) {
+        const auto sys_tp = std::chrono::system_clock::from_time_t(static_cast<std::time_t>(res.filetime_epoch));
+        const auto file_tp = std::chrono::file_clock::from_sys(sys_tp);
+        std::filesystem::last_write_time(dest_path, file_tp, ec);
     }
     return {};
 }
@@ -85,7 +167,7 @@ int CliRunner::run(
     int argc,
     char** argv,
     std::ostream& out,
-    std::ostream& err,
+    std::ostream& err_default,
     bool load_default_rc
 ) {
     std::vector<std::string> raw_args;
@@ -94,6 +176,17 @@ int CliRunner::run(
     }
 
     const CliOptions opts = ArgParser::parse(raw_args, load_default_rc);
+
+    std::ofstream custom_err_stream;
+    std::ostream* err_ptr = &err_default;
+    if (!opts.stderr_path.empty() && opts.stderr_path != "-") {
+        custom_err_stream.open(opts.stderr_path, std::ios::app);
+        if (custom_err_stream) err_ptr = &custom_err_stream;
+    } else if (opts.stderr_path == "-") {
+        err_ptr = &out;
+    }
+    std::ostream& err = *err_ptr;
+
     if (!opts.error_message.empty()) {
         if (!opts.silent || opts.show_error) {
             err << "pax: " << opts.error_message << "\nTry 'pax --help' for usage.\n";
@@ -125,7 +218,6 @@ int CliRunner::run(
         return 0;
     }
 
-    // Offline Replay action
     if (opts.action == CliAction::Replay) {
         const std::string expected_url = opts.requests.empty() ? std::string{} : opts.requests.front().url;
         auto replayed = labs::ReplayLab::replay(opts.replay_path, expected_url);
@@ -155,7 +247,6 @@ int CliRunner::run(
         return 2;
     }
 
-    // Request Diff action
     if (opts.action == CliAction::Diff) {
         Response left, right;
         if (!opts.replay_path.empty()) {
@@ -179,7 +270,6 @@ int CliRunner::run(
         return (left.ok() && right.ok()) ? 0 : 1;
     }
 
-    // Benchmark action
     if (opts.action == CliAction::Benchmark) {
         const auto bench = labs::BenchmarkLab::run(
             engine, opts.requests.front(), opts.benchmark_runs, 2, opts.compare_curl);
@@ -194,7 +284,10 @@ int CliRunner::run(
     } else {
         responses.reserve(opts.requests.size());
         for (const auto& r : opts.requests) {
-            responses.push_back(engine.execute(r));
+            Response res = engine.execute(r);
+            const bool failed = !res.ok();
+            responses.push_back(std::move(res));
+            if (failed && opts.fail_early) break;
         }
     }
 
@@ -208,6 +301,10 @@ int CliRunner::run(
         if (!res.ok()) {
             if (!opts.silent || opts.show_error) {
                 err << "pax: (" << static_cast<int>(res.status) << ") " << res.error_message << "\n";
+            }
+            if (req.remove_on_error && !req.output_path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(req.output_path, ec);
             }
             if (req.fail_with_body) {
                 (void)write_response_output(req, res, out);

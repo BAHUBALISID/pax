@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -163,6 +164,92 @@ std::string normalize_url_input(std::string_view url) {
     return std::string(url);
 }
 
+std::optional<int64_t> parse_time_cond_value(std::string_view raw, int& out_cond) {
+    out_cond = 1;
+    if (!raw.empty() && raw.front() == '-') {
+        out_cond = 2;
+        raw.remove_prefix(1);
+    }
+    if (raw.empty()) return std::nullopt;
+
+    std::error_code ec;
+    const std::string as_path(raw);
+    if (std::filesystem::exists(as_path, ec) && !ec) {
+        const auto ft = std::filesystem::last_write_time(as_path, ec);
+        if (!ec) {
+            const auto sctp = std::chrono::file_clock::to_sys(ft);
+            return static_cast<int64_t>(
+                std::chrono::duration_cast<std::chrono::seconds>(sctp.time_since_epoch()).count());
+        }
+    }
+
+    bool all_digits = true;
+    for (unsigned char c : raw) {
+        if (!std::isdigit(c)) { all_digits = false; break; }
+    }
+    if (all_digits) {
+        try { return static_cast<int64_t>(std::stoll(as_path)); } catch (...) { return std::nullopt; }
+    }
+    return std::nullopt;
+}
+
+bool parse_port_range_str(std::string_view s, long& out_start, long& out_range) {
+    const auto dash = s.find('-');
+    try {
+        if (dash == std::string_view::npos) {
+            out_start = std::stol(std::string(s));
+            out_range = 1;
+            return out_start > 0;
+        }
+        const long a = std::stol(std::string(s.substr(0, dash)));
+        const long b = std::stol(std::string(s.substr(dash + 1)));
+        if (a <= 0 || b < a) return false;
+        out_start = a;
+        out_range = (b - a) + 1;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void parse_header_collection(std::vector<Header>& target, const std::string& hv, std::string& err_msg) {
+    auto parse_one = [&](std::string_view line) -> bool {
+        const auto col = line.find(':');
+        if (col != std::string_view::npos) {
+            Header h{trim_ascii(line.substr(0, col)), trim_ascii(line.substr(col + 1))};
+            if (h.name.empty()) return false;
+            target.push_back(std::move(h));
+            return true;
+        }
+        const auto semi = line.find(';');
+        if (semi != std::string_view::npos) {
+            Header h{trim_ascii(line.substr(0, semi)), ""};
+            if (h.name.empty()) return false;
+            target.push_back(std::move(h));
+            return true;
+        }
+        return false;
+    };
+
+    if (!hv.empty() && hv.front() == '@') {
+        std::ifstream hfs(hv.substr(1));
+        if (!hfs) {
+            err_msg = "Unable to open header file: " + hv.substr(1);
+            return;
+        }
+        std::string line;
+        while (std::getline(hfs, line)) {
+            if (trim_ascii(line).empty()) continue;
+            if (!parse_one(line)) {
+                err_msg = "Malformed header line in file: " + line;
+                return;
+            }
+        }
+    } else if (!parse_one(hv)) {
+        err_msg = "Malformed header (expected 'Name: value'): " + hv;
+    }
+}
+
 std::vector<std::string> discover_rc_args(const std::vector<std::string>& cli_args) {
     for (const auto& a : cli_args) {
         if (a == "-q" || a == "--disable") {
@@ -276,6 +363,129 @@ PAX Intelligence, Diagnostics & Lab Tools:
 )";
 }
 
+Result<std::vector<std::string>> ArgParser::expand_url_globs(std::string_view pattern) {
+    static constexpr size_t kMaxExpandedUrls = 4096;
+    std::vector<std::string> results = {""};
+
+    auto append_alternatives = [&](const std::vector<std::string>& alts) -> bool {
+        if (alts.empty()) return true;
+        if (results.size() * alts.size() > kMaxExpandedUrls) {
+            return false;
+        }
+        std::vector<std::string> next;
+        next.reserve(results.size() * alts.size());
+        for (const auto& base : results) {
+            for (const auto& alt : alts) {
+                next.push_back(base + alt);
+            }
+        }
+        results = std::move(next);
+        return true;
+    };
+
+    for (size_t i = 0; i < pattern.size();) {
+        if (pattern[i] == '{') {
+            const auto close = pattern.find('}', i + 1);
+            if (close == std::string_view::npos) {
+                return Result<std::vector<std::string>>::failure(
+                    StatusCode::InvalidArgument, "Unmatched '{' in URL glob expression");
+            }
+            const auto inner = pattern.substr(i + 1, close - (i + 1));
+            std::vector<std::string> alts;
+            size_t start = 0;
+            while (start <= inner.size()) {
+                const auto comma = inner.find(',', start);
+                if (comma == std::string_view::npos) {
+                    alts.emplace_back(inner.substr(start));
+                    break;
+                }
+                alts.emplace_back(inner.substr(start, comma - start));
+                start = comma + 1;
+            }
+            if (!append_alternatives(alts)) {
+                return Result<std::vector<std::string>>::failure(
+                    StatusCode::InvalidArgument, "URL glob expansion exceeds 4096 URL limit");
+            }
+            i = close + 1;
+            continue;
+        }
+
+        if (pattern[i] == '[') {
+            const auto close = pattern.find(']', i + 1);
+            if (close != std::string_view::npos) {
+                const auto inner = pattern.substr(i + 1, close - (i + 1));
+                if (inner.find(':') == std::string_view::npos || inner.find('-') != std::string_view::npos) {
+                    const auto dash = inner.find('-');
+                    if (dash != std::string_view::npos) {
+                        std::string_view left_sv = inner.substr(0, dash);
+                        std::string_view right_and_step = inner.substr(dash + 1);
+                        int step = 1;
+                        if (const auto col = right_and_step.find(':'); col != std::string_view::npos) {
+                            try { step = std::max(1, std::stoi(std::string(right_and_step.substr(col + 1)))); } catch (...) {
+                                return Result<std::vector<std::string>>::failure(
+                                    StatusCode::InvalidArgument, "Invalid step in URL range glob");
+                            }
+                            right_and_step = right_and_step.substr(0, col);
+                        }
+
+                        std::vector<std::string> alts;
+                        auto is_num = [](std::string_view s) {
+                            if (s.empty()) return false;
+                            for (unsigned char c : s) if (!std::isdigit(c)) return false;
+                            return true;
+                        };
+                        if (is_num(left_sv) && is_num(right_and_step)) {
+                            const long a = std::stol(std::string(left_sv));
+                            const long b = std::stol(std::string(right_and_step));
+                            if (b < a) {
+                                return Result<std::vector<std::string>>::failure(
+                                    StatusCode::InvalidArgument, "Descending numeric URL glob unsupported");
+                            }
+                            const size_t width = (left_sv.size() > 1 && left_sv.front() == '0') ? left_sv.size() : 0;
+                            for (long v = a; v <= b; v += step) {
+                                std::string s = std::to_string(v);
+                                if (width > s.size()) s = std::string(width - s.size(), '0') + s;
+                                alts.push_back(std::move(s));
+                                if (alts.size() > kMaxExpandedUrls) {
+                                    return Result<std::vector<std::string>>::failure(
+                                        StatusCode::InvalidArgument, "URL range glob too large");
+                                }
+                            }
+                            if (!append_alternatives(alts)) {
+                                return Result<std::vector<std::string>>::failure(
+                                    StatusCode::InvalidArgument, "URL glob expansion exceeds 4096 URL limit");
+                            }
+                            i = close + 1;
+                            continue;
+                        }
+                        if (left_sv.size() == 1 && right_and_step.size() == 1 && left_sv[0] <= right_and_step[0]) {
+                            for (int c = static_cast<unsigned char>(left_sv[0]);
+                                 c <= static_cast<unsigned char>(right_and_step[0]);
+                                 c += step) {
+                                alts.emplace_back(1, static_cast<char>(c));
+                            }
+                            if (!append_alternatives(alts)) {
+                                return Result<std::vector<std::string>>::failure(
+                                    StatusCode::InvalidArgument, "URL glob expansion exceeds 4096 URL limit");
+                            }
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        const size_t next_special = pattern.find_first_of("{[", i + 1);
+        const std::string chunk(pattern.substr(i, next_special == std::string_view::npos ? std::string_view::npos : next_special - i));
+        for (auto& base : results) base += chunk;
+        if (next_special == std::string_view::npos) break;
+        i = next_special;
+    }
+
+    return Result<std::vector<std::string>>::success(std::move(results));
+}
+
 Result<std::vector<std::string>> ArgParser::parse_config_file(const std::string& path) {
     std::ifstream ifs(path);
     if (!ifs) {
@@ -345,24 +555,40 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
     std::vector<Request> completed_sections;
     std::vector<std::string> pending_urls;
     bool json_mode = false;
-    bool next_section_after_empty = false;
+    bool global_remote_name_all = false;
 
-    auto flush_section = [&]() {
+    auto flush_section = [&]() -> bool {
         if (pending_urls.empty()) {
             if (!current.url.empty()) {
                 completed_sections.push_back(current);
             }
         } else {
             for (const auto& u : pending_urls) {
-                Request clone = current;
-                clone.url = u;
-                completed_sections.push_back(std::move(clone));
+                std::vector<std::string> expanded;
+                if (current.globoff) {
+                    expanded.push_back(u);
+                } else {
+                    auto g = expand_url_globs(u);
+                    if (!g.ok()) {
+                        opts.error_message = g.error.message;
+                        return false;
+                    }
+                    expanded = std::move(*g.value);
+                }
+                for (const auto& final_url : expanded) {
+                    Request clone = current;
+                    clone.url = final_url;
+                    if (global_remote_name_all && clone.output_path.empty()) {
+                        clone.remote_name = true;
+                    }
+                    completed_sections.push_back(std::move(clone));
+                }
             }
             pending_urls.clear();
         }
         current = Request{};
         json_mode = false;
-        next_section_after_empty = false;
+        return true;
     };
 
     auto need_value = [&](size_t& idx, std::string_view flag, std::string& out_val) -> bool {
@@ -393,7 +619,7 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
             return opts;
         }
         if (arg == "--next" || arg == "-:") {
-            flush_section();
+            if (!flush_section()) return opts;
             continue;
         }
         if (arg == "--") {
@@ -422,39 +648,27 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
 
             if (opt == "--request") {
                 if (!get_val(current.method)) return opts;
+            } else if (opt == "--request-target") {
+                if (!get_val(current.request_target)) return opts;
+            } else if (opt == "--url") {
+                std::string u;
+                if (!get_val(u)) return opts;
+                pending_urls.push_back(normalize_url_input(u));
+            } else if (opt == "--url-query") {
+                std::string uq;
+                if (!get_val(uq)) return opts;
+                current.url_queries.push_back(uq);
             } else if (opt == "--get") {
                 current.get_with_data = true;
             } else if (opt == "--head") {
                 current.head_only = true;
-            } else if (opt == "--include") {
+            } else if (opt == "--include" || opt == "--show-headers") {
                 current.include_headers_in_output = true;
             } else if (opt == "--header") {
                 std::string hv;
                 if (!get_val(hv)) return opts;
-                if (!hv.empty() && hv.front() == '@') {
-                    std::ifstream hfs(hv.substr(1));
-                    if (!hfs) {
-                        opts.error_message = "Unable to open header file: " + hv.substr(1);
-                        return opts;
-                    }
-                    std::string line;
-                    while (std::getline(hfs, line)) {
-                        if (trim_ascii(line).empty()) continue;
-                        Header parsed;
-                        if (!parse_header_line(line, parsed)) {
-                            opts.error_message = "Malformed header line in file: " + line;
-                            return opts;
-                        }
-                        current.headers.push_back(std::move(parsed));
-                    }
-                } else {
-                    Header parsed;
-                    if (!parse_header_line(hv, parsed)) {
-                        opts.error_message = "Malformed header (expected 'Name: value'): " + hv;
-                        return opts;
-                    }
-                    current.headers.push_back(std::move(parsed));
-                }
+                parse_header_collection(current.headers, hv, opts.error_message);
+                if (!opts.error_message.empty()) return opts;
             } else if (opt == "--user-agent") {
                 std::string ua;
                 if (!get_val(ua)) return opts;
@@ -516,8 +730,23 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
                 std::string fv;
                 if (!get_val(fv)) return opts;
                 current.form_parts.push_back(parse_form_part(fv));
+            } else if (opt == "--form-string") {
+                std::string fv;
+                if (!get_val(fv)) return opts;
+                FormPart p;
+                const auto eq = fv.find('=');
+                if (eq == std::string::npos) {
+                    p.name = fv;
+                } else {
+                    p.name = fv.substr(0, eq);
+                    p.value = fv.substr(eq + 1);
+                }
+                p.allow_file_syntax = false;
+                current.form_parts.push_back(std::move(p));
             } else if (opt == "--upload-file") {
                 if (!get_val(current.upload_file_path)) return opts;
+            } else if (opt == "--append") {
+                current.append_upload = true;
             } else if (opt == "--location") {
                 current.follow_redirects = true;
             } else if (opt == "--location-trusted") {
@@ -530,18 +759,56 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
                     opts.error_message = "Invalid --max-redirs integer: " + v;
                     return opts;
                 }
+            } else if (opt == "--post301") {
+                current.post_redir_mask |= 1u;
+            } else if (opt == "--post302") {
+                current.post_redir_mask |= 2u;
+            } else if (opt == "--post303") {
+                current.post_redir_mask |= 4u;
             } else if (opt == "--insecure") {
                 current.tls.insecure_explicit = true;
             } else if (opt == "--cacert") {
                 if (!get_val(current.tls.ca_bundle_path)) return opts;
             } else if (opt == "--capath") {
                 if (!get_val(current.tls.ca_path)) return opts;
+            } else if (opt == "--ca-native") {
+                current.tls.ca_native = true;
             } else if (opt == "--cert") {
                 if (!get_val(current.tls.client_cert_path)) return opts;
+            } else if (opt == "--cert-type") {
+                if (!get_val(current.tls.cert_type)) return opts;
             } else if (opt == "--key") {
                 if (!get_val(current.tls.client_key_path)) return opts;
+            } else if (opt == "--key-type") {
+                if (!get_val(current.tls.key_type)) return opts;
             } else if (opt == "--pass") {
                 if (!get_val(current.tls.client_key_password)) return opts;
+            } else if (opt == "--pinnedpubkey") {
+                if (!get_val(current.tls.pinned_pubkey)) return opts;
+            } else if (opt == "--crlfile") {
+                if (!get_val(current.tls.crl_file)) return opts;
+            } else if (opt == "--ciphers") {
+                if (!get_val(current.tls.ciphers)) return opts;
+            } else if (opt == "--tls13-ciphers") {
+                if (!get_val(current.tls.tls13_ciphers)) return opts;
+            } else if (opt == "--curves") {
+                if (!get_val(current.tls.curves)) return opts;
+            } else if (opt == "--cert-status") {
+                current.tls.verify_status = true;
+            } else if (opt == "--no-alpn") {
+                current.tls.no_alpn = true;
+            } else if (opt == "--no-sessionid") {
+                current.tls.no_sessionid = true;
+            } else if (opt == "--false-start") {
+                current.tls.false_start = true;
+            } else if (opt == "--hsts") {
+                if (!get_val(current.tls.hsts_file)) return opts;
+            } else if (opt == "--alt-svc") {
+                if (!get_val(current.tls.alt_svc_file)) return opts;
+            } else if (opt == "--tlsv1" || opt == "--tlsv1.0") {
+                current.tls.min_version = TlsVersion::Tls1_0;
+            } else if (opt == "--tlsv1.1") {
+                current.tls.min_version = TlsVersion::Tls1_1;
             } else if (opt == "--tlsv1.2") {
                 current.tls.min_version = TlsVersion::Tls1_2;
             } else if (opt == "--tlsv1.3") {
@@ -555,12 +822,27 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
                     opts.error_message = "Unsupported --tls-max value (expected 1.2 or 1.3): " + v;
                     return opts;
                 }
+            } else if (opt == "--http0.9") {
+                current.http09_allowed = true;
+            } else if (opt == "--http1.0") {
+                current.http_version = HttpVersionPreference::Http1_0;
             } else if (opt == "--http1.1") {
                 current.http_version = HttpVersionPreference::Http1_1;
             } else if (opt == "--http2") {
                 current.http_version = HttpVersionPreference::Http2;
+            } else if (opt == "--http2-prior-knowledge") {
+                current.http2_prior_knowledge = true;
+                current.http_version = HttpVersionPreference::Http2;
             } else if (opt == "--http3") {
                 current.http_version = HttpVersionPreference::Http3;
+            } else if (opt == "--http3-only") {
+                current.http_version = HttpVersionPreference::Http3Only;
+            } else if (opt == "--path-as-is") {
+                current.path_as_is = true;
+            } else if (opt == "--raw") {
+                current.raw_http = true;
+            } else if (opt == "--ignore-content-length") {
+                current.ignore_content_length = true;
             } else if (opt == "--ipv4") {
                 current.ip_resolve = IpResolveMode::IPv4;
             } else if (opt == "--ipv6") {
@@ -573,6 +855,31 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
                 std::string v;
                 if (!get_val(v)) return opts;
                 current.connect_to_entries.push_back(v);
+            } else if (opt == "--dns-servers") {
+                if (!get_val(current.dns_servers)) return opts;
+            } else if (opt == "--doh-url") {
+                if (!get_val(current.doh_url)) return opts;
+            } else if (opt == "--doh-insecure") {
+                current.doh_insecure = true;
+            } else if (opt == "--interface") {
+                if (!get_val(current.interface_name)) return opts;
+            } else if (opt == "--local-port") {
+                std::string v;
+                if (!get_val(v)) return opts;
+                if (!parse_port_range_str(v, current.local_port, current.local_port_range)) {
+                    opts.error_message = "Invalid --local-port range: " + v;
+                    return opts;
+                }
+            } else if (opt == "--unix-socket") {
+                if (!get_val(current.unix_socket_path)) return opts;
+            } else if (opt == "--abstract-unix-socket") {
+                if (!get_val(current.abstract_unix_socket_path)) return opts;
+            } else if (opt == "--proto") {
+                if (!get_val(current.allowed_protocols)) return opts;
+            } else if (opt == "--proto-redir") {
+                if (!get_val(current.allowed_redir_protocols)) return opts;
+            } else if (opt == "--proto-default") {
+                if (!get_val(current.proto_default)) return opts;
             } else if (opt == "--compressed") {
                 current.compressed = true;
             } else if (opt == "--no-compressed") {
@@ -588,6 +895,8 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
                 current.auth.scheme = AuthScheme::Digest;
             } else if (opt == "--ntlm") {
                 current.auth.scheme = AuthScheme::Ntlm;
+            } else if (opt == "--negotiate") {
+                current.auth.scheme = AuthScheme::Negotiate;
             } else if (opt == "--anyauth") {
                 current.auth.scheme = AuthScheme::Any;
             } else if (opt == "--oauth2-bearer") {
@@ -595,8 +904,60 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
                 if (!get_val(tok)) return opts;
                 current.auth.scheme = AuthScheme::Bearer;
                 current.auth.bearer_token = tok;
+            } else if (opt == "--aws-sigv4") {
+                if (!get_val(current.auth.aws_sigv4)) return opts;
+            } else if (opt == "--netrc") {
+                current.auth.netrc_mode = 2;
+            } else if (opt == "--netrc-optional") {
+                current.auth.netrc_mode = 1;
+            } else if (opt == "--netrc-file") {
+                if (!get_val(current.auth.netrc_file)) return opts;
+            } else if (opt == "--service-name") {
+                if (!get_val(current.auth.service_name)) return opts;
             } else if (opt == "--proxy") {
                 if (!get_val(current.proxy.url)) return opts;
+            } else if (opt == "--proxy1.0") {
+                if (!get_val(current.proxy.url)) return opts;
+                current.proxy.type = ProxyType::Http1_0;
+            } else if (opt == "--preproxy") {
+                if (!get_val(current.proxy.preproxy)) return opts;
+            } else if (opt == "--socks4") {
+                if (!get_val(current.proxy.url)) return opts;
+                current.proxy.type = ProxyType::Socks4;
+            } else if (opt == "--socks4a") {
+                if (!get_val(current.proxy.url)) return opts;
+                current.proxy.type = ProxyType::Socks4a;
+            } else if (opt == "--socks5") {
+                if (!get_val(current.proxy.url)) return opts;
+                current.proxy.type = ProxyType::Socks5;
+            } else if (opt == "--socks5-hostname") {
+                if (!get_val(current.proxy.url)) return opts;
+                current.proxy.type = ProxyType::Socks5Hostname;
+            } else if (opt == "--proxy-basic") {
+                current.proxy.auth_scheme = AuthScheme::Basic;
+            } else if (opt == "--proxy-digest") {
+                current.proxy.auth_scheme = AuthScheme::Digest;
+            } else if (opt == "--proxy-ntlm") {
+                current.proxy.auth_scheme = AuthScheme::Ntlm;
+            } else if (opt == "--proxy-negotiate") {
+                current.proxy.auth_scheme = AuthScheme::Negotiate;
+            } else if (opt == "--proxy-anyauth") {
+                current.proxy.auth_scheme = AuthScheme::Any;
+            } else if (opt == "--proxy-header") {
+                std::string hv;
+                if (!get_val(hv)) return opts;
+                parse_header_collection(current.proxy.headers, hv, opts.error_message);
+                if (!opts.error_message.empty()) return opts;
+            } else if (opt == "--proxy-cacert") {
+                if (!get_val(current.proxy.ca_bundle_path)) return opts;
+            } else if (opt == "--proxy-capath") {
+                if (!get_val(current.proxy.ca_path)) return opts;
+            } else if (opt == "--proxy-insecure") {
+                current.proxy.insecure = true;
+            } else if (opt == "--proxy-http2") {
+                current.proxy.proxy_http2 = true;
+            } else if (opt == "--suppress-connect-headers") {
+                current.proxy.suppress_connect_headers = true;
             } else if (opt == "--proxy-user") {
                 std::string v;
                 if (!get_val(v)) return opts;
@@ -616,26 +977,69 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
             } else if (opt == "--continue-at") {
                 std::string v;
                 if (!get_val(v)) return opts;
-                if (v == "-") current.resume_from = 0; // Requires auto stat of existing output file
+                if (v == "-") current.resume_from = -2;
                 else {
                     try { current.resume_from = std::stoll(v); } catch (...) {
                         opts.error_message = "Invalid --continue-at offset: " + v;
                         return opts;
                     }
                 }
+            } else if (opt == "--etag-save") {
+                if (!get_val(current.etag_save_path)) return opts;
+            } else if (opt == "--etag-compare") {
+                if (!get_val(current.etag_compare_path)) return opts;
+            } else if (opt == "--time-cond") {
+                std::string v;
+                if (!get_val(v)) return opts;
+                int cond = 1;
+                auto epoch = parse_time_cond_value(v, cond);
+                if (!epoch) { opts.error_message = "Invalid --time-cond path or epoch: " + v; return opts; }
+                current.time_condition = cond;
+                current.time_value_epoch = *epoch;
+            } else if (opt == "--remote-time") {
+                current.remote_time = true;
             } else if (opt == "--output") {
                 if (!get_val(current.output_path)) return opts;
+            } else if (opt == "--output-dir") {
+                if (!get_val(current.output_dir)) return opts;
+            } else if (opt == "--dump-header") {
+                if (!get_val(current.dump_header_path)) return opts;
+            } else if (opt == "--create-dirs") {
+                current.create_dirs = true;
             } else if (opt == "--remote-name") {
                 current.remote_name = true;
+            } else if (opt == "--remote-name-all") {
+                global_remote_name_all = true;
+                current.remote_name = true;
+            } else if (opt == "--remote-header-name") {
+                current.remote_header_name = true;
+            } else if (opt == "--no-clobber") {
+                current.no_clobber = true;
+            } else if (opt == "--skip-existing") {
+                current.skip_existing = true;
+            } else if (opt == "--remove-on-error") {
+                current.remove_on_error = true;
+            } else if (opt == "--out-null") {
+                current.out_null = true;
+            } else if (opt == "--no-buffer") {
+                current.unbuffered = true;
+            } else if (opt == "--globoff") {
+                current.globoff = true;
             } else if (opt == "--fail") {
                 current.fail_on_http_error = true;
             } else if (opt == "--fail-with-body") {
                 current.fail_on_http_error = true;
                 current.fail_with_body = true;
+            } else if (opt == "--fail-early") {
+                opts.fail_early = true;
             } else if (opt == "--silent") {
                 opts.silent = true;
             } else if (opt == "--show-error") {
                 opts.show_error = true;
+            } else if (opt == "--no-progress-meter" || opt == "--progress-bar") {
+                opts.no_progress_meter = true;
+            } else if (opt == "--stderr") {
+                if (!get_val(opts.stderr_path)) return opts;
             } else if (opt == "--verbose") {
                 current.verbose = true;
             } else if (opt == "--trace") {
@@ -661,6 +1065,12 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
                 auto ms = parse_seconds_to_ms(v);
                 if (!ms) { opts.error_message = "Invalid --connect-timeout: " + v; return opts; }
                 current.connect_timeout_ms = *ms;
+            } else if (opt == "--expect100-timeout") {
+                std::string v;
+                if (!get_val(v)) return opts;
+                auto ms = parse_seconds_to_ms(v);
+                if (!ms) { opts.error_message = "Invalid --expect100-timeout: " + v; return opts; }
+                current.expect100_timeout_ms = *ms;
             } else if (opt == "--limit-rate") {
                 std::string v;
                 if (!get_val(v)) return opts;
@@ -668,6 +1078,88 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
                 if (!bps) { opts.error_message = "Invalid --limit-rate: " + v; return opts; }
                 current.max_recv_speed_bps = *bps;
                 current.max_send_speed_bps = *bps;
+            } else if (opt == "--speed-limit") {
+                std::string v;
+                if (!get_val(v)) return opts;
+                auto bps = parse_rate_bytes_per_sec(v);
+                if (!bps) { opts.error_message = "Invalid --speed-limit: " + v; return opts; }
+                current.low_speed_limit_bps = *bps;
+            } else if (opt == "--speed-time") {
+                std::string v;
+                if (!get_val(v)) return opts;
+                try { current.low_speed_time_sec = std::stoll(v); } catch (...) {
+                    opts.error_message = "Invalid --speed-time: " + v;
+                    return opts;
+                }
+            } else if (opt == "--max-filesize") {
+                std::string v;
+                if (!get_val(v)) return opts;
+                auto bytes = parse_rate_bytes_per_sec(v);
+                if (!bytes) { opts.error_message = "Invalid --max-filesize: " + v; return opts; }
+                current.max_filesize_bytes = *bytes;
+            } else if (opt == "--happy-eyeballs-timeout-ms") {
+                std::string v;
+                if (!get_val(v)) return opts;
+                try { current.happy_eyeballs_timeout_ms = std::stoll(v); } catch (...) {
+                    opts.error_message = "Invalid --happy-eyeballs-timeout-ms: " + v;
+                    return opts;
+                }
+            } else if (opt == "--tcp-nodelay") {
+                current.tcp_nodelay = true;
+            } else if (opt == "--no-tcp-nodelay") {
+                current.tcp_nodelay = false;
+            } else if (opt == "--tcp-fastopen") {
+                current.tcp_fastopen = true;
+            } else if (opt == "--no-keepalive") {
+                current.no_keepalive = true;
+            } else if (opt == "--keepalive-time") {
+                std::string v;
+                if (!get_val(v)) return opts;
+                try { current.keepalive_time_sec = std::stoll(v); } catch (...) {
+                    opts.error_message = "Invalid --keepalive-time: " + v;
+                    return opts;
+                }
+            } else if (opt == "--keepalive-cnt") {
+                std::string v;
+                if (!get_val(v)) return opts;
+                try { current.keepalive_cnt = std::stoll(v); } catch (...) {
+                    opts.error_message = "Invalid --keepalive-cnt: " + v;
+                    return opts;
+                }
+            } else if (opt == "--ftp-pasv") {
+                current.ftp_pasv = true;
+            } else if (opt == "--ftp-port") {
+                if (!get_val(current.ftp_port)) return opts;
+            } else if (opt == "--ftp-create-dirs") {
+                current.ftp_create_dirs = true;
+            } else if (opt == "--ftp-ssl-control") {
+                current.ftp_ssl_control = true;
+            } else if (opt == "--ssl-reqd") {
+                current.ssl_reqd = true;
+            } else if (opt == "--list-only") {
+                current.list_only = true;
+            } else if (opt == "--use-ascii") {
+                current.use_ascii = true;
+            } else if (opt == "--quote") {
+                std::string q;
+                if (!get_val(q)) return opts;
+                current.quote_commands.push_back(q);
+            } else if (opt == "--mail-from") {
+                if (!get_val(current.mail_from)) return opts;
+            } else if (opt == "--mail-rcpt") {
+                std::string r;
+                if (!get_val(r)) return opts;
+                current.mail_rcpt.push_back(r);
+            } else if (opt == "--mail-auth") {
+                if (!get_val(current.mail_auth)) return opts;
+            } else if (opt == "--mail-rcpt-allowfails") {
+                current.mail_rcpt_allowfails = true;
+            } else if (opt == "--knownhosts") {
+                if (!get_val(current.ssh_knownhosts)) return opts;
+            } else if (opt == "--hostpubsha256") {
+                if (!get_val(current.ssh_hostpubsha256)) return opts;
+            } else if (opt == "--pubkey") {
+                if (!get_val(current.ssh_pubkey)) return opts;
             } else if (opt == "--retry") {
                 std::string v;
                 if (!get_val(v)) return opts;
@@ -773,11 +1265,56 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
                     case 'v': current.verbose = true; break;
                     case 'f': current.fail_on_http_error = true; break;
                     case 'O': current.remote_name = true; break;
+                    case 'J': current.remote_header_name = true; break;
+                    case 'g': current.globoff = true; break;
+                    case 'n': current.auth.netrc_mode = 2; break;
+                    case 'N': current.unbuffered = true; break;
+                    case 'R': current.remote_time = true; break;
+                    case 'a': current.append_upload = true; break;
+                    case 'l': current.list_only = true; break;
+                    case 'B': current.use_ascii = true; break;
+                    case '0': current.http_version = HttpVersionPreference::Http1_0; break;
+                    case '1': current.tls.min_version = TlsVersion::Tls1_0; break;
                     case 'p': current.proxy.http_tunnel = true; break;
                     case 'j': current.cookies.new_session = true; break;
                     case '4': current.ip_resolve = IpResolveMode::IPv4; break;
                     case '6': current.ip_resolve = IpResolveMode::IPv6; break;
                     case 'Z': opts.parallel = true; break;
+                    case 'D': if (!take_short_val(current.dump_header_path)) return opts; break;
+                    case 'P': if (!take_short_val(current.ftp_port)) return opts; break;
+                    case 'Q': {
+                        std::string q;
+                        if (!take_short_val(q)) return opts;
+                        current.quote_commands.push_back(q);
+                        break;
+                    }
+                    case 'Y': {
+                        std::string sp;
+                        if (!take_short_val(sp)) return opts;
+                        auto bps = parse_rate_bytes_per_sec(sp);
+                        if (!bps) { opts.error_message = "Invalid -Y speed limit: " + sp; return opts; }
+                        current.low_speed_limit_bps = *bps;
+                        break;
+                    }
+                    case 'y': {
+                        std::string st;
+                        if (!take_short_val(st)) return opts;
+                        try { current.low_speed_time_sec = std::stoll(st); } catch (...) {
+                            opts.error_message = "Invalid -y seconds: " + st;
+                            return opts;
+                        }
+                        break;
+                    }
+                    case 'z': {
+                        std::string tc;
+                        if (!take_short_val(tc)) return opts;
+                        int cond = 1;
+                        auto epoch = parse_time_cond_value(tc, cond);
+                        if (!epoch) { opts.error_message = "Invalid -z time condition: " + tc; return opts; }
+                        current.time_condition = cond;
+                        current.time_value_epoch = *epoch;
+                        break;
+                    }
                     case 'H': {
                         std::string hv;
                         if (!take_short_val(hv)) return opts;
@@ -841,7 +1378,7 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
                     case 'C': {
                         std::string cv;
                         if (!take_short_val(cv)) return opts;
-                        if (cv == "-") current.resume_from = 0;
+                        if (cv == "-") current.resume_from = -2;
                         else {
                             try { current.resume_from = std::stoll(cv); } catch (...) {
                                 opts.error_message = "Invalid -C offset: " + cv;
@@ -906,7 +1443,7 @@ CliOptions ArgParser::parse(const std::vector<std::string>& raw_args, bool load_
         if (!has_hdr("Accept")) current.headers.push_back({"Accept", "application/json"});
     }
 
-    flush_section();
+    if (!flush_section()) return opts;
     opts.requests = std::move(completed_sections);
     return opts;
 }
